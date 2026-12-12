@@ -4,10 +4,13 @@
 
 ## 구성
 
-- `supabase/migrations/` 데이터베이스 표와 보안 규칙. 파일 이름 순서대로 적용합니다.
-- `supabase/tests/rls_check.sql` 보안 규칙 점검. SQL 편집기에서 실행하면 오류 메시지 안에 점검 결과가 나옵니다. 데이터는 남지 않습니다.
-- `supabase/functions/` 수집기 (2단계에서 추가)
-- `web/` 대시보드 (3단계에서 추가)
+- 대시보드 주소: https://lancekim1004.github.io/sns-analytics/
+- `docs/` 대시보드 화면. GitHub Pages가 이 폴더를 그대로 배포합니다.
+- `supabase/migrations/` 데이터베이스 표, 보안 규칙, 예약 실행. 파일 이름 순서대로 적용합니다.
+- `supabase/functions/collect/` 수집기. 플랫폼마다 파일이 하나씩 있습니다.
+- `supabase/checks/rls_check.sql` 보안 규칙 점검. SQL 편집기에서 실행하면 오류 창에 "RLS-CHECK PASS"가 나옵니다. 데이터는 남지 않습니다.
+- `tests/` 대시보드 숫자 계산 시험. `node --test tests/metrics.test.mjs`로 실행합니다.
+- `guides/` 사람이 직접 하는 설정 안내.
 
 ## 작업 대상
 
