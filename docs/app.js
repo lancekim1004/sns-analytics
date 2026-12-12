@@ -119,12 +119,21 @@ function renderHome() {
       <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></li>`;
   }).join('');
 
-  app.innerHTML = `
+  const empty = ds.dates.length === 0 && runs.length === 0;
+  const header = `
     <header class="top">
-      <div><h1>오늘의 요약</h1><div class="sub">${esc(shortDate(s.endDate))} 수집 기준</div></div>
+      <div><h1>오늘의 요약</h1><div class="sub">${empty ? '기록 없음' : `${esc(shortDate(s.endDate))} 수집 기준`}</div></div>
       <div><button class="icon-btn" data-action="refresh" aria-label="새로고침">↻</button>
       <button class="icon-btn" data-action="logout">로그아웃</button></div>
-    </header>
+    </header>`;
+  if (empty) {
+    app.innerHTML = `${header}
+    <div class="card"><p class="verdict">볼 수 있는 기록이 없어요</p>
+      <p class="note">첫 수집 전이거나, 이 계정이 아직 소유자로 등록되지 않았어요.</p></div>`;
+    return;
+  }
+
+  app.innerHTML = `${header}
     ${healthHtml(health)}
     <div class="card">${verdictHtml(s)}</div>
     <div class="tiles">
@@ -133,8 +142,7 @@ function renderHome() {
       <div class="tile"><div class="label">팔로워 합계</div><div class="value num">${fmt(s.total.followers)}</div>
         ${s.total.followersChange != null ? `<div>지난주보다 ${deltaHtml(s.total.followersChange)}</div>` : '<div class="delta">비교 전</div>'}</div>
     </div>
-    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>
-    ${ds.dates.length === 0 ? '<p class="center muted">아직 기록이 없거나, 이 계정에 열람 권한이 없습니다.</p>' : ''}`;
+    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>`;
 }
 
 // ---------- 게시글 순위 ----------
