@@ -10,8 +10,6 @@ const FORMAT_LABEL = { video: '영상', short: '쇼츠', reel: '릴스', photo: 
 const PLATFORM_NAME = Object.fromEntries(PLATFORMS.map((p) => [p.id, p.name]));
 const REFRESH_AFTER_MS = 5 * 60_000;
 const TOKEN_WARN_DAYS = 7;
-// 로그인한 소유자만 연결을 시작할 수 있다. 플랫폼 로그인을 거쳐 토큰이 서버 비밀 저장소에 바로 저장된다.
-const CONNECT_URL = { instagram: `${SUPABASE_URL}/functions/v1/collect/instagram/connect` };
 
 // platform: null이면 전체, 아니면 그 플랫폼만 (홈 카드와 게시글 화면이 같이 씀)
 const state = { tab: 'home', windowDays: 7, platform: null, data: null, loadedAt: 0 };
@@ -120,26 +118,6 @@ function verdictHtml(s) {
   return `<p class="verdict">기록을 쌓는 중이에요 (${s.daysCollected}일째)</p><p class="note">${notes}</p>`;
 }
 
-const connectLink = (platform, label) =>
-  CONNECT_URL[platform] ? `<button type="button" class="connect" data-connect="${platform}">${label}</button>` : '';
-
-async function startConnect(platform, button) {
-  button.disabled = true;
-  button.textContent = '여는 중…';
-  try {
-    const { data: { session } } = await db.auth.getSession();
-    const res = await fetch(CONNECT_URL[platform], { method: 'POST', headers: { Authorization: `Bearer ${session?.access_token ?? ''}` } });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || !body.url) throw new Error(body.error ?? `응답 ${res.status}`);
-    location.assign(body.url);
-  } catch (e) {
-    button.disabled = false;
-    button.textContent = '연결하기';
-    app.insertAdjacentHTML('afterbegin', `<div class="warn">연결을 시작하지 못했습니다: ${esc(e.message)}</div>`);
-    window.scrollTo(0, 0);
-  }
-}
-
 // 메타 토큰은 수집기가 자동 갱신한다. 갱신이 계속 실패해 만료가 다가오면 알린다.
 function tokenWarnings(tokens) {
   return tokens.map((t) => {
@@ -147,7 +125,7 @@ function tokenWarnings(tokens) {
     if (days >= TOKEN_WARN_DAYS) return '';
     const name = PLATFORM_NAME[t.platform];
     const label = days < 0 ? `${name} 연결이 만료됐어요` : `${name} 연결이 ${days === 0 ? '오늘' : `${days}일 뒤`} 만료돼요`;
-    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. ${connectLink(t.platform, '다시 연결하기')}</p></div>`;
+    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. 새 토큰을 발급해 Supabase 비밀 값에 넣어 주세요.</p></div>`;
   }).join('');
 }
 
@@ -161,8 +139,7 @@ function healthHtml(health) {
     const label = { failed: '수집 실패', stale: '하루 넘게 수집 안 됨', partial: '일부만 수집됨' }[h.state];
     const since = h.lastSuccessAt ? `마지막 성공 ${whenKorean(h.lastSuccessAt)}` : '성공한 수집 없음';
     return `<details class="warn"><summary>⚠ ${esc(h.name)} ${label}</summary>
-      <p>${esc(since)}</p>${h.error ? `<p>${esc(h.error)}</p>` : ''}
-      ${/연결/.test(h.error ?? '') ? `<p>${connectLink(h.platform, '연결하기')}</p>` : ''}</details>`;
+      <p>${esc(since)}</p>${h.error ? `<p>${esc(h.error)}</p>` : ''}</details>`;
   }).join('') + okLine;
 }
 
@@ -177,10 +154,7 @@ function renderHome() {
     const r = byPlatform[h.platform];
     const on = selected === h.platform;
     const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}${on ? '<span class="viewing">보는 중</span>' : ''}</span>`;
-    if (!r) {
-      const status = h.state === 'none' ? '연결 전' : '기록 없음';
-      return `<li><div class="prow">${name}<span class="none">${connectLink(h.platform, '연결하기') || status}</span></div></li>`;
-    }
+    if (!r) return `<li><div class="prow">${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></div></li>`;
     return `<li><button type="button" class="prow" data-platform="${h.platform}" aria-pressed="${on}">${name}
       <span class="metric num"><small class="muted">팔로워</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
       <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></button></li>`;
@@ -290,11 +264,9 @@ tabs.addEventListener('click', (e) => {
 });
 
 app.addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action], [data-window], [data-platform], [data-connect]');
+  const el = e.target.closest('[data-action], [data-window], [data-platform]');
   if (!el || el.disabled) return;
-  if (el.dataset.connect) {
-    await startConnect(el.dataset.connect, el);
-  } else if (el.dataset.platform !== undefined) {
+  if (el.dataset.platform !== undefined) {
     // 같은 플랫폼을 다시 누르거나 "전체"를 누르면 합계로
     const id = el.dataset.platform || null;
     state.platform = state.platform === id ? null : id;

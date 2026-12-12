@@ -108,8 +108,8 @@ begin
   end;
   reset role;
 
-  -- 토큰과 소유자 확인 함수는 수집기(service_role)만 실행 가능
-  foreach fn in array array['public.token_get(public.platform)', 'public.token_put(public.platform, text)', 'public.is_app_owner(uuid)'] loop
+  -- 토큰 함수는 수집기(service_role)만 실행 가능
+  foreach fn in array array['public.token_get(public.platform)', 'public.token_put(public.platform, text)'] loop
     foreach r in array array['anon', 'authenticated'] loop
       results := results || jsonb_build_object(fn || ':' || r || '_no_execute', not has_function_privilege(r, fn, 'execute'));
     end loop;
@@ -126,7 +126,7 @@ begin
   select coalesce(jsonb_object_agg(key, value), '{}'::jsonb) into failed
   from jsonb_each(results) where value <> 'true'::jsonb;
 
-  if (select count(*) from jsonb_object_keys(results)) <> 4 + 5 * 6 + 2 + 3 * 2 then
+  if (select count(*) from jsonb_object_keys(results)) <> 4 + 5 * 6 + 2 + 2 * 2 then
     raise exception 'RLS-CHECK FAIL 항목 수가 예상과 다름: %', results;
   elsif failed = '{}'::jsonb then
     raise exception 'RLS-CHECK PASS (%개 항목)', (select count(*) from jsonb_object_keys(results));
