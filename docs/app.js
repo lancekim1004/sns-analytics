@@ -39,7 +39,12 @@ const dateTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', mont
 const shortDate = (iso) => { const [, m, d] = iso.split('-'); return `${Number(m)}월 ${Number(d)}일`; };
 const slashDate = (iso) => { const [, m, d] = iso.split('-'); return `${Number(m)}/${Number(d)}`; };
 const times = (m) => `${m >= 10 ? Math.round(m) : m.toFixed(1)}배`;
-const waitText = (days) => (days <= 1 ? '내일부터' : `${days}일 뒤부터`);
+const afterText = (days) => (days <= 1 ? '내일' : `${days}일 뒤`);
+const waitText = (days) => `${afterText(days)}부터`;
+// 지난주 비교에 필요한 기록 일수. 팔로워는 7일 전 기록 하나, 조회수는 이번 7일과 지난 7일의 하루 조회수
+// (하루 조회수는 전날 기록이 있어야 계산되는 플랫폼이 있어 첫날 다음부터 14일).
+const followerWaitDays = (s) => Math.max(1, 8 - s.daysCollected);
+const viewsWaitDays = (s) => Math.max(1, 15 - s.daysCollected);
 
 function whenKorean(iso) {
   const day = koreaToday(Date.parse(iso));
@@ -207,8 +212,10 @@ function viewsTileHtml(fig, prefix) {
   return `<div class="tile"><div class="label">${prefix}${label}</div><div class="value">${fmt(fig.value)}</div>${foot}</div>`;
 }
 
-function viewsShortLabel(fig) {
-  return fig.kind === 'cumulative' ? '누적 조회' : `${fig.days}일 조회`;
+// 플랫폼별 표의 큰 숫자는 세 플랫폼 모두 게시글 누적 합계. 계산되는 최근 n일 조회수가 있으면 아래에 작게
+// (지난주 대비 증감은 위 카드에서 플랫폼을 고르면 보인다).
+function recentViewsHtml(fig) {
+  return fig.kind === 'window' ? `<small class="muted">최근 ${fig.days}일 ${fmt(fig.value)}</small>` : '';
 }
 
 function statusLineHtml(s) {
@@ -219,7 +226,11 @@ function statusLineHtml(s) {
     if (fig.change < 0) return `<p class="status-line down">지난주보다 조회수가 ${pct != null ? `${pct}% ` : ''}줄었어요</p>`;
     return '<p class="status-line">지난주와 조회수가 같아요</p>';
   }
-  return `<p class="status-line">기록 ${s.daysCollected}일째 · 지난주 비교는 ${waitText(Math.max(1, 15 - s.daysCollected))}</p>`;
+  const views = waitText(viewsWaitDays(s));
+  const when = s.total.followersChange == null
+    ? `팔로워는 ${afterText(followerWaitDays(s))}, 조회수는 ${views}`
+    : `조회수는 ${views}`;
+  return `<p class="status-line">기록 ${s.daysCollected}일째 · ${when} 지난주와 비교해요</p>`;
 }
 
 // 메타 토큰은 수집기가 자동 갱신한다. 갱신이 계속 실패해 만료가 다가오면 알린다.
@@ -273,12 +284,11 @@ function renderHome() {
   const v = selected ? byPlatform[selected] : s.total;
   const prefix = selected ? `${esc(PLATFORM_NAME[selected])} · ` : '';
   const followersLabel = selected ? `${prefix}${FOLLOWER_WORD[selected]}` : '팔로워 합계';
-  const followerWait = Math.max(1, 8 - s.daysCollected);
   const tiles = v
     ? `<div class="tiles${selected ? ` picked ${selected}` : ''}">
         ${viewsTileHtml(v.views, prefix)}
         <div class="tile"><div class="label">${followersLabel}</div><div class="value">${fmt(v.followers)}</div>
-          ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : `<div class="delta">지난주 비교는 ${waitText(followerWait)}</div>`}</div>
+          ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : `<div class="delta">지난주 비교는 ${waitText(followerWaitDays(s))}</div>`}</div>
       </div>`
     : `<div class="card"><p class="note">${esc(PLATFORM_NAME[selected])} 기록이 아직 없어요.</p></div>`;
 
@@ -289,7 +299,7 @@ function renderHome() {
     if (!r) return `<li class="prow">${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></li>`;
     return `<li class="prow">${name}
       <span class="metric"><small class="muted">${FOLLOWER_WORD[h.platform]}</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
-      <span class="metric"><small class="muted">${viewsShortLabel(r.views)}</small><b>${fmt(r.views.value)}</b>${deltaHtml(r.views.change, r.views.prev)}</span></li>`;
+      <span class="metric"><small class="muted">누적 조회</small><b>${fmt(r.cumulativeViews)}</b>${recentViewsHtml(r.views)}</span></li>`;
   }).join('');
 
   app.innerHTML = `${header}

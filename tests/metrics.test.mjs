@@ -71,6 +71,7 @@ test('합계 조회수 카드는 모든 플랫폼의 하루 조회수가 있어�
   assert.deepEqual(s.total.views, { kind: 'cumulative', days: 0, value: 149, change: null, prev: null });
   const ig = s.rows.find((r) => r.platform === 'instagram');
   assert.deepEqual(ig.views, { kind: 'window', days: 1, value: 125, change: null, prev: null });
+  assert.deepEqual(s.rows.map((r) => [r.platform, r.cumulativeViews]), [['youtube', 40], ['instagram', 109]], '플랫폼별 누적 조회는 하루 조회수가 있어도 게시글 합계');
 });
 
 test('플랫폼이 하루 조회수를 주면 그 값을 쓴다', () => {

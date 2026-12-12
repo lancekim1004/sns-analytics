@@ -168,6 +168,7 @@ export function summarize(ds, now = Date.now()) {
       followers,
       followersChange: change(followers, followersOn(ds, p.id, addDays(endDate, -7))),
       views: viewsFigure(ds, [p.id], endDate),
+      cumulativeViews: cumulativeViews(ds, [p.id]),
     };
   });
 
