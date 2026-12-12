@@ -1,0 +1,235 @@
+import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js';
+import { addDays, buildDataset, collectionHealth, koreaToday, PLATFORMS, rankPosts, summarize } from './metrics.js';
+
+const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
+const app = document.getElementById('app');
+const tabs = document.getElementById('tabs');
+
+const FORMAT_LABEL = { video: '영상', short: '쇼츠', reel: '릴스', photo: '사진', carousel: '여러 장', text: '글' };
+const PLATFORM_NAME = Object.fromEntries(PLATFORMS.map((p) => [p.id, p.name]));
+const REFRESH_AFTER_MS = 5 * 60_000;
+
+const state = { tab: 'home', windowDays: 7, data: null, loadedAt: 0 };
+
+// ---------- 표시 형식 ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+const compact = new Intl.NumberFormat('ko-KR', { notation: 'compact', maximumFractionDigits: 1 });
+const fmt = (n) => (n == null ? '–' : Math.abs(n) < 10_000 ? n.toLocaleString('ko-KR') : compact.format(n));
+const dateTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+const shortDate = (iso) => { const [, m, d] = iso.split('-'); return `${Number(m)}월 ${Number(d)}일`; };
+
+function whenKorean(iso) {
+  const day = koreaToday(Date.parse(iso));
+  const today = koreaToday();
+  const time = dateTime.format(new Date(iso)).split(' ').at(-1);
+  if (day === today) return `오늘 ${time}`;
+  if (day === addDays(today, -1)) return `어제 ${time}`;
+  return dateTime.format(new Date(iso));
+}
+
+function ageKorean(iso) {
+  const days = Math.floor((Date.parse(koreaToday()) - Date.parse(koreaToday(Date.parse(iso)))) / 86_400_000);
+  return days <= 0 ? '오늘' : days === 1 ? '어제' : `${days}일 전`;
+}
+
+function deltaHtml(change, before, unit = '') {
+  if (change == null) return '';
+  const cls = change > 0 ? 'up' : change < 0 ? 'down' : '';
+  const arrow = change > 0 ? '▲' : change < 0 ? '▼' : '−';
+  const pct = before ? ` (${change > 0 ? '+' : ''}${((change / before) * 100).toFixed(1)}%)` : '';
+  return `<span class="delta ${cls}">${arrow} ${fmt(Math.abs(change))}${unit}${pct}</span>`;
+}
+
+// ---------- 데이터 ----------
+async function load() {
+  const since = addDays(koreaToday(), -16);
+  const postsSince = new Date(Date.now() - 106 * 86_400_000).toISOString();
+  const [accounts, posts, runs] = await Promise.all([
+    db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, collected_at').gte('snapshot_date', since),
+    db.from('posts')
+      .select('id, platform, title, url, format, published_at, post_daily(snapshot_date, views, likes, comments, shares)')
+      .gte('published_at', postsSince)
+      .gte('post_daily.snapshot_date', since),
+    db.from('collection_runs').select('platform, status, started_at, finished_at, error').order('started_at', { ascending: false }).limit(60),
+  ]);
+  const failed = [accounts, posts, runs].find((r) => r.error);
+  if (failed) throw new Error(failed.error.message);
+  state.data = {
+    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data }),
+    runs: runs.data,
+  };
+  state.loadedAt = Date.now();
+}
+
+async function refresh() {
+  app.innerHTML = '<p class="center muted">불러오는 중…</p>';
+  try {
+    await load();
+    render();
+  } catch (e) {
+    app.innerHTML = `<div class="warn">불러오지 못했습니다: ${esc(e.message)}</div>`;
+  }
+}
+
+// ---------- 홈 ----------
+function verdictHtml(s) {
+  const t = s.total;
+  if (t.viewsChange != null) {
+    const pct = t.viewsPrev7 ? Math.round((t.viewsChange / t.viewsPrev7) * 100) : null;
+    if (t.viewsChange > 0) return `<p class="verdict up">지난주보다 조회수가 ${pct != null ? `${pct}% ` : ''}늘었어요</p>`;
+    if (t.viewsChange < 0) return `<p class="verdict down">지난주보다 조회수가 ${pct != null ? `${Math.abs(pct)}% ` : ''}줄었어요</p>`;
+    return '<p class="verdict">지난주와 조회수가 같아요</p>';
+  }
+  const followerWait = Math.max(0, 8 - s.daysCollected);
+  const viewWait = Math.max(0, 15 - s.daysCollected);
+  const notes = [
+    followerWait ? `팔로워 비교는 ${followerWait}일 뒤부터 나와요.` : '',
+    viewWait ? `조회수 지난주 비교는 ${viewWait}일 뒤부터 나와요.` : '수집이 빠진 날이 있어 조회수 비교를 잠시 할 수 없어요.',
+  ].filter(Boolean).join(' ');
+  return `<p class="verdict">기록을 쌓는 중이에요 (${s.daysCollected}일째)</p><p class="note">${notes}</p>`;
+}
+
+function healthHtml(health) {
+  const problems = health.filter((h) => ['failed', 'stale', 'partial'].includes(h.state));
+  const connected = health.filter((h) => h.state !== 'none');
+  const lastAt = connected.map((h) => h.lastSuccessAt).filter(Boolean).sort().at(-1);
+  const okLine = lastAt ? `<p class="ok-line">마지막 수집 ${esc(whenKorean(lastAt))}</p>` : '';
+  if (!problems.length) return okLine;
+  return problems.map((h) => {
+    const label = { failed: '수집 실패', stale: '하루 넘게 수집 안 됨', partial: '일부만 수집됨' }[h.state];
+    const since = h.lastSuccessAt ? `마지막 성공 ${whenKorean(h.lastSuccessAt)}` : '성공한 수집 없음';
+    return `<details class="warn"><summary>⚠ ${esc(h.name)} ${label}</summary>
+      <p>${esc(since)}</p>${h.error ? `<p>${esc(h.error)}</p>` : ''}</details>`;
+  }).join('') + okLine;
+}
+
+function renderHome() {
+  const { ds, runs } = state.data;
+  const s = summarize(ds);
+  const health = collectionHealth(runs);
+  const byPlatform = Object.fromEntries(s.rows.map((r) => [r.platform, r]));
+
+  const platformRows = health.map((h) => {
+    const r = byPlatform[h.platform];
+    const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}</span>`;
+    if (!r) return `<li>${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></li>`;
+    return `<li>${name}
+      <span class="metric num"><small class="muted">팔로워</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
+      <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></li>`;
+  }).join('');
+
+  app.innerHTML = `
+    <header class="top">
+      <div><h1>오늘의 요약</h1><div class="sub">${esc(shortDate(s.endDate))} 수집 기준</div></div>
+      <div><button class="icon-btn" data-action="refresh" aria-label="새로고침">↻</button>
+      <button class="icon-btn" data-action="logout">로그아웃</button></div>
+    </header>
+    ${healthHtml(health)}
+    <div class="card">${verdictHtml(s)}</div>
+    <div class="tiles">
+      <div class="tile"><div class="label">최근 7일 조회수</div><div class="value num">${fmt(s.total.views7)}</div>
+        ${s.total.viewsChange != null ? `<div>지난주보다 ${deltaHtml(s.total.viewsChange, s.total.viewsPrev7)}</div>` : '<div class="delta">비교 전</div>'}</div>
+      <div class="tile"><div class="label">팔로워 합계</div><div class="value num">${fmt(s.total.followers)}</div>
+        ${s.total.followersChange != null ? `<div>지난주보다 ${deltaHtml(s.total.followersChange)}</div>` : '<div class="delta">비교 전</div>'}</div>
+    </div>
+    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>
+    ${ds.dates.length === 0 ? '<p class="center muted">아직 기록이 없거나, 이 계정에 열람 권한이 없습니다.</p>' : ''}`;
+}
+
+// ---------- 게시글 순위 ----------
+function renderPosts() {
+  const ranked = rankPosts(state.data.ds, state.windowDays);
+  const seg = [7, 30, 90].map((d) => `<button type="button" data-window="${d}" aria-pressed="${d === state.windowDays}">${d}일</button>`).join('');
+  const items = ranked.map((p, i) => `
+    <a class="card post" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">
+      <div class="rank num">${i + 1}</div>
+      <div>
+        <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(FORMAT_LABEL[p.format] ?? p.format)} · ${esc(ageKorean(p.publishedAt))}</div>
+        <div class="title">${esc(p.title || '(제목 없음)')}</div>
+        <div class="stats num">
+          <span>조회 <b>${fmt(p.views)}</b> ${p.viewsChange != null ? deltaHtml(p.viewsChange) : ''}</span>
+          <span>좋아요 <b>${fmt(p.likes)}</b></span>
+          <span>댓글 <b>${fmt(p.comments)}</b></span>
+          <span>공유 <b>${fmt(p.shares)}</b></span>
+        </div>
+      </div>
+    </a>`).join('');
+  app.innerHTML = `
+    <header class="top"><div><h1>게시글 순위</h1><div class="sub">플랫폼 구분 없이 조회수 순 · ▲는 하루 증가</div></div></header>
+    <div class="segmented" role="group" aria-label="기간">${seg}</div>
+    ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 게시글이 없습니다.</p>`}`;
+}
+
+function renderTrend() {
+  app.innerHTML = `
+    <header class="top"><div><h1>추이</h1></div></header>
+    <div class="card"><p class="note">조회수와 팔로워의 일별·주별 그래프는 6단계에서 추가됩니다.</p></div>`;
+}
+
+// ---------- 로그인 ----------
+function renderLogin(message = '') {
+  tabs.hidden = true;
+  app.innerHTML = `
+    <form class="login">
+      <h1>SNS 분석</h1>
+      <input name="email" type="email" autocomplete="username" placeholder="이메일" required>
+      <input name="password" type="password" autocomplete="current-password" placeholder="비밀번호" required>
+      <button type="submit">로그인</button>
+      <p class="error" role="alert">${esc(message)}</p>
+    </form>`;
+  app.querySelector('form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = new FormData(e.target);
+    e.target.querySelector('button').disabled = true;
+    const { error } = await db.auth.signInWithPassword({ email: form.get('email'), password: form.get('password') });
+    if (error) renderLogin(error.message === 'Invalid login credentials' ? '이메일 또는 비밀번호가 맞지 않습니다.' : error.message);
+  });
+}
+
+// ---------- 화면 전환 ----------
+function render() {
+  tabs.hidden = false;
+  for (const b of tabs.querySelectorAll('button')) {
+    if (b.dataset.tab === state.tab) b.setAttribute('aria-current', 'page');
+    else b.removeAttribute('aria-current');
+  }
+  ({ home: renderHome, posts: renderPosts, trend: renderTrend })[state.tab]();
+}
+
+tabs.addEventListener('click', (e) => {
+  const tab = e.target.closest('button')?.dataset.tab;
+  if (!tab || !state.data) return;
+  state.tab = tab;
+  render();
+  window.scrollTo(0, 0);
+});
+
+app.addEventListener('click', async (e) => {
+  const el = e.target.closest('[data-action], [data-window]');
+  if (!el) return;
+  if (el.dataset.window) {
+    state.windowDays = Number(el.dataset.window);
+    renderPosts();
+  } else if (el.dataset.action === 'refresh') {
+    await refresh();
+  } else if (el.dataset.action === 'logout') {
+    await db.auth.signOut();
+  }
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && state.data && Date.now() - state.loadedAt > REFRESH_AFTER_MS) refresh();
+});
+
+let signedIn = false;
+db.auth.onAuthStateChange((event, session) => {
+  if (session && !signedIn) {
+    signedIn = true;
+    setTimeout(refresh, 0);
+  } else if (!session) {
+    signedIn = false;
+    state.data = null;
+    renderLogin();
+  }
+});
