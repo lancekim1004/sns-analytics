@@ -72,8 +72,23 @@ header.top .sub { font-size: 13px; color: var(--text-2); margin-top: 2px; }
 .dot.threads { background: var(--threads); }
 
 .platforms { list-style: none; margin: 0; padding: 0; }
-.platforms li { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 16px; padding: 12px 0; border-top: 1px solid var(--line); align-items: baseline; }
-.platforms li:first-child { border-top: 0; padding-top: 0; }
+.platforms li { border-top: 1px solid var(--line); }
+.platforms li:first-child { border-top: 0; }
+.prow { display: grid; grid-template-columns: 1fr auto auto; gap: 4px 16px; align-items: baseline; width: calc(100% + 16px); padding: 12px 8px; margin: 0 -8px; border: 0; border-radius: 10px; background: none; text-align: left; }
+button.prow { cursor: pointer; }
+.prow[aria-pressed="true"] { background: var(--bg); box-shadow: inset 3px 0 0 var(--text); }
+.viewing { margin-left: 8px; font-size: 12px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--text); color: var(--surface); vertical-align: 1px; }
+.section-title small { font-size: 12px; font-weight: 400; margin-left: 6px; }
+
+.chips { display: flex; gap: 6px; overflow-x: auto; margin-bottom: 10px; scrollbar-width: none; }
+.chips button { flex: none; display: inline-flex; align-items: center; height: 36px; padding: 0 14px; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--text-2); cursor: pointer; font-size: 14px; }
+.chips .dot { margin-right: 6px; }
+.chips button[aria-pressed="true"] { background: var(--text); border-color: var(--text); color: var(--surface); font-weight: 650; }
+.chips button:disabled { opacity: .4; cursor: default; }
+.tiles.picked .tile { border-top-width: 4px; }
+.tiles.picked.youtube .tile { border-top-color: var(--youtube); }
+.tiles.picked.instagram .tile { border-top-color: var(--instagram); }
+.tiles.picked.threads .tile { border-top-color: var(--threads); }
 .platforms .pname { font-weight: 600; }
 .platforms .metric { text-align: right; }
 .platforms .metric b { display: block; font-size: 16px; }

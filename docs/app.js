@@ -10,7 +10,8 @@ const FORMAT_LABEL = { video: '영상', short: '쇼츠', reel: '릴스', photo: 
 const PLATFORM_NAME = Object.fromEntries(PLATFORMS.map((p) => [p.id, p.name]));
 const REFRESH_AFTER_MS = 5 * 60_000;
 
-const state = { tab: 'home', windowDays: 7, data: null, loadedAt: 0 };
+// platform: null이면 전체, 아니면 그 플랫폼만 (홈 카드와 게시글 화면이 같이 씀)
+const state = { tab: 'home', windowDays: 7, platform: null, data: null, loadedAt: 0 };
 
 // ---------- 표시 형식 ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -72,6 +73,30 @@ async function refresh() {
   }
 }
 
+// ---------- 플랫폼 필터 ----------
+// 기록이 하나라도 있는 플랫폼만 고를 수 있다.
+function availablePlatforms(ds) {
+  const has = new Set([...ds.accounts.values()].map((a) => a.platform).concat(ds.posts.map((p) => p.platform)));
+  return PLATFORMS.filter((p) => has.has(p.id)).map((p) => p.id);
+}
+
+function selectedPlatform(ds) {
+  if (state.platform && !availablePlatforms(ds).includes(state.platform)) state.platform = null;
+  return state.platform;
+}
+
+function filterHtml(ds) {
+  const available = availablePlatforms(ds);
+  const chip = (id, label) => {
+    const on = (state.platform ?? '') === id;
+    const disabled = id && !available.includes(id);
+    return `<button type="button" data-platform="${id}" aria-pressed="${on}"${disabled ? ' disabled title="연결 전"' : ''}>
+      ${id ? `<span class="dot ${id}"></span>` : ''}${esc(label)}</button>`;
+  };
+  return `<div class="chips" role="group" aria-label="플랫폼 선택">
+    ${chip('', '전체')}${PLATFORMS.map((p) => chip(p.id, p.name)).join('')}</div>`;
+}
+
 // ---------- 홈 ----------
 function verdictHtml(s) {
   const t = s.total;
@@ -110,14 +135,20 @@ function renderHome() {
   const health = collectionHealth(runs);
   const byPlatform = Object.fromEntries(s.rows.map((r) => [r.platform, r]));
 
+  const selected = selectedPlatform(ds);
   const platformRows = health.map((h) => {
     const r = byPlatform[h.platform];
-    const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}</span>`;
-    if (!r) return `<li>${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></li>`;
-    return `<li>${name}
+    const on = selected === h.platform;
+    const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}${on ? '<span class="viewing">보는 중</span>' : ''}</span>`;
+    if (!r) return `<li><div class="prow">${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></div></li>`;
+    return `<li><button type="button" class="prow" data-platform="${h.platform}" aria-pressed="${on}">${name}
       <span class="metric num"><small class="muted">팔로워</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
-      <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></li>`;
+      <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></button></li>`;
   }).join('');
+
+  // 카드 수치: 전체면 합계, 플랫폼을 골랐으면 그 플랫폼 줄 (모양이 같다)
+  const v = selected ? byPlatform[selected] ?? {} : s.total;
+  const prefix = selected ? `${esc(PLATFORM_NAME[selected])} · ` : '';
 
   const empty = ds.dates.length === 0 && runs.length === 0;
   const header = `
@@ -136,18 +167,22 @@ function renderHome() {
   app.innerHTML = `${header}
     ${healthHtml(health)}
     <div class="card">${verdictHtml(s)}</div>
-    <div class="tiles">
-      <div class="tile"><div class="label">최근 7일 조회수</div><div class="value num">${fmt(s.total.views7)}</div>
-        ${s.total.viewsChange != null ? `<div>지난주보다 ${deltaHtml(s.total.viewsChange, s.total.viewsPrev7)}</div>` : '<div class="delta">비교 전</div>'}</div>
-      <div class="tile"><div class="label">팔로워 합계</div><div class="value num">${fmt(s.total.followers)}</div>
-        ${s.total.followersChange != null ? `<div>지난주보다 ${deltaHtml(s.total.followersChange)}</div>` : '<div class="delta">비교 전</div>'}</div>
+    ${filterHtml(ds)}
+    <div class="tiles${selected ? ` picked ${selected}` : ''}">
+      <div class="tile"><div class="label">${prefix}최근 7일 조회수</div><div class="value num">${fmt(v.views7)}</div>
+        ${v.viewsChange != null ? `<div>지난주보다 ${deltaHtml(v.viewsChange, v.viewsPrev7)}</div>` : '<div class="delta">비교 전</div>'}</div>
+      <div class="tile"><div class="label">${selected ? `${prefix}팔로워` : '팔로워 합계'}</div><div class="value num">${fmt(v.followers)}</div>
+        ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : '<div class="delta">비교 전</div>'}</div>
     </div>
-    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>`;
+    <div class="card"><h2 class="section-title">플랫폼별 <small class="muted">누르면 위 카드에 그 플랫폼만</small></h2><ul class="platforms">${platformRows}</ul></div>`;
 }
 
 // ---------- 게시글 순위 ----------
 function renderPosts() {
-  const ranked = rankPosts(state.data.ds, state.windowDays);
+  const { ds } = state.data;
+  const selected = selectedPlatform(ds);
+  const ranked = rankPosts(ds, state.windowDays).filter((p) => !selected || p.platform === selected);
+  const scope = selected ? `${PLATFORM_NAME[selected]} ` : '';
   const seg = [7, 30, 90].map((d) => `<button type="button" data-window="${d}" aria-pressed="${d === state.windowDays}">${d}일</button>`).join('');
   const items = ranked.map((p, i) => `
     <a class="card post" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">
@@ -164,9 +199,10 @@ function renderPosts() {
       </div>
     </a>`).join('');
   app.innerHTML = `
-    <header class="top"><div><h1>게시글 순위</h1><div class="sub">플랫폼 구분 없이 조회수 순 · ▲는 하루 증가</div></div></header>
+    <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} 조회수 순 · ▲는 하루 증가</div></div></header>
+    ${filterHtml(ds)}
     <div class="segmented" role="group" aria-label="기간">${seg}</div>
-    ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 게시글이 없습니다.</p>`}`;
+    ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}`;
 }
 
 function renderTrend() {
@@ -214,9 +250,14 @@ tabs.addEventListener('click', (e) => {
 });
 
 app.addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action], [data-window]');
-  if (!el) return;
-  if (el.dataset.window) {
+  const el = e.target.closest('[data-action], [data-window], [data-platform]');
+  if (!el || el.disabled) return;
+  if (el.dataset.platform !== undefined) {
+    // 같은 플랫폼을 다시 누르거나 "전체"를 누르면 합계로
+    const id = el.dataset.platform || null;
+    state.platform = state.platform === id ? null : id;
+    render();
+  } else if (el.dataset.window) {
     state.windowDays = Number(el.dataset.window);
     renderPosts();
   } else if (el.dataset.action === 'refresh') {
