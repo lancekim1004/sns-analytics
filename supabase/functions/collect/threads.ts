@@ -14,7 +14,7 @@
 //   게시글 인사이트 views, likes, replies, reposts, quotes, shares (lifetime) - insights
 //   목록 GET /me/threads: limit 최대 100, since(유닉스 시각), after 커서. 다른 사람 글 재게시는 REPOST_FACADE - reference/user, posts/reposts
 import type { Collector, CollectorContext, PostFormat, PostSnapshot, StoredToken } from './types.ts';
-import { TRACK_DAYS } from './types.ts';
+import { SCOPE_DAYS } from './types.ts';
 import { hmacHex, keepFresh, type TokenInfo } from './meta_token.ts';
 
 const HOST = 'https://graph.threads.com';
@@ -194,8 +194,8 @@ const FORMATS: Record<Exclude<Thread['media_type'], 'REPOST_FACADE'>, PostFormat
   AUDIO: 'video',
 };
 
-async function recentThreads(api: Api, warnings: string[]): Promise<Thread[]> {
-  const since = Math.floor((Date.now() - TRACK_DAYS * DAY_MS) / 1000);
+async function recentThreads(api: Api, days: number, warnings: string[]): Promise<Thread[]> {
+  const since = Math.floor((Date.now() - days * DAY_MS) / 1000);
   const out: Thread[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
@@ -279,6 +279,6 @@ export const collectThreads: Collector = async (ctx) => {
     warnings.push(`팔로워 수를 받지 못함: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  const posts = await withInsights(api, await recentThreads(api, warnings), warnings);
+  const posts = await withInsights(api, await recentThreads(api, SCOPE_DAYS[ctx.scope], warnings), warnings);
   return { account: { followers, totalViews: null, viewsDay: null }, posts, warnings };
 };

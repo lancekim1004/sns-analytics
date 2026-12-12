@@ -15,7 +15,7 @@
 //   appsecret_proof = HMAC-SHA256(key=앱 시크릿, 토큰)          - graph-api/securing-requests
 //   게시글 인사이트 views, shares, 최대 48시간 지연              - instagram-media/insights
 import type { Collector, CollectorContext, PostFormat, PostSnapshot } from './types.ts';
-import { TRACK_DAYS } from './types.ts';
+import { SCOPE_DAYS } from './types.ts';
 import { hmacHex, keepFresh, saveWithRetry, type TokenInfo as BaseTokenInfo } from './meta_token.ts';
 
 const GRAPH = 'https://graph.facebook.com/v27.0';
@@ -232,8 +232,8 @@ function titleOf(caption: string | undefined): string | null {
   return caption?.split('\n').map((l) => l.trim()).find(Boolean) ?? null;
 }
 
-async function recentMedia(graph: Graph, igId: string, warnings: string[]): Promise<Media[]> {
-  const cutoff = Date.now() - TRACK_DAYS * DAY_MS;
+async function recentMedia(graph: Graph, igId: string, days: number, warnings: string[]): Promise<Media[]> {
+  const cutoff = Date.now() - days * DAY_MS;
   let fields = MEDIA_FIELDS_FULL;
   const out: Media[] = [];
   let after: string | undefined;
@@ -333,20 +333,23 @@ export const collectInstagram: Collector = async (ctx) => {
   const me = await graph(igId, { fields: 'username,followers_count' });
 
   // 오늘 줄의 하루 조회수 = 어제(KST) 하루 조회수. 지난 줄은 늦게 확정된 값으로 고친다.
+  // 하루 단위 값이라 매일 아침 수집에서만 읽는다.
   let viewsDay: number | null = null;
   const viewsDayCorrections: { date: string; viewsDay: number }[] = [];
-  try {
-    viewsDay = await dayViews(graph, igId, addDays(ctx.today, -1));
-    for (let back = 1; back <= CORRECTION_DAYS; back++) {
-      const rowDate = addDays(ctx.today, -back);
-      const v = await dayViews(graph, igId, addDays(rowDate, -1));
-      if (v != null) viewsDayCorrections.push({ date: rowDate, viewsDay: v });
+  if (ctx.scope === 'full') {
+    try {
+      viewsDay = await dayViews(graph, igId, addDays(ctx.today, -1));
+      for (let back = 1; back <= CORRECTION_DAYS; back++) {
+        const rowDate = addDays(ctx.today, -back);
+        const v = await dayViews(graph, igId, addDays(rowDate, -1));
+        if (v != null) viewsDayCorrections.push({ date: rowDate, viewsDay: v });
+      }
+    } catch (e) {
+      warnings.push(`계정 조회수를 받지 못함: ${e instanceof Error ? e.message : String(e)}`);
     }
-  } catch (e) {
-    warnings.push(`계정 조회수를 받지 못함: ${e instanceof Error ? e.message : String(e)}`);
   }
 
-  const media = await recentMedia(graph, igId, warnings);
+  const media = await recentMedia(graph, igId, SCOPE_DAYS[ctx.scope], warnings);
   const posts = await withInsights(graph, media, warnings);
 
   return {

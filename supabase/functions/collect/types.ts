@@ -43,6 +43,8 @@ export interface StoredToken {
 export interface CollectorContext {
   // 오늘 날짜(KST, YYYY-MM-DD). 저장하는 줄의 날짜와 같다.
   today: string;
+  // 어느 기간의 게시글을 읽을지. 하루 단위 계정 지표(인스타그램 하루 조회수 등)는 full 에서만 읽는다.
+  scope: Scope;
   // Edge Function 비밀 값. 없으면 오류.
   secret: (name: string) => string;
   // 이 플랫폼의 저장된 토큰. 없으면 null.
@@ -53,5 +55,9 @@ export interface CollectorContext {
 // 플랫폼 수집기는 API 응답을 Snapshot 으로 바꾸는 일만 한다. 저장은 공통 코드가 한다.
 export type Collector = (ctx: CollectorContext) => Promise<Snapshot>;
 
-// 게시 후 이 기간 안의 게시글만 매일 추적한다.
-export const TRACK_DAYS = 90;
+// 매일 아침 수집(daily)은 90일 안의 모든 글, 매시간 수집(hourly)과 "지금 수집"(manual)은
+// 7일 안의 글과 팔로워만 읽는다. 시간 단위 기록은 7일 안의 글에만 쌓인다.
+export type RunKind = 'daily' | 'hourly' | 'manual';
+export type Scope = 'full' | 'recent';
+export const SCOPE_DAYS: Record<Scope, number> = { full: 90, recent: 7 };
+export const SCOPE_OF: Record<RunKind, Scope> = { daily: 'full', hourly: 'recent', manual: 'recent' };

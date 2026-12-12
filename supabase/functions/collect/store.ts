@@ -1,37 +1,53 @@
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2';
-import type { Platform, Snapshot, StoredToken } from './types.ts';
+import type { Platform, PostSnapshot, Scope, Snapshot, StoredToken } from './types.ts';
+import { SCOPE_DAYS } from './types.ts';
 
 function check<T>(result: { data: T; error: { message: string } | null }, what: string): T {
   if (result.error) throw new Error(`${what} 저장 실패: ${result.error.message}`);
   return result.data;
 }
 
-// 같은 날 다시 실행하면 그날 줄을 최신 값으로 덮어쓴다(날짜+대상이 고유 키).
+// 하루 기록(account_daily, post_daily)은 매일 아침 전체 수집(full)에서만 쓴다.
+//   같은 날 다시 실행하면 그날 줄을 최신 값으로 덮어쓴다(날짜+대상이 고유 키).
+// 시간 기록(account_hourly, post_hourly)은 모든 실행에서 수집 시각으로 한 줄씩 더한다.
+//   게시글은 올린 지 7일 안의 것만 남긴다. 30일 지난 시간 기록은 데이터베이스가 매일 지운다.
 export async function saveSnapshot(
   db: SupabaseClient,
   platform: Platform,
+  scope: Scope,
   date: string,
   snap: Snapshot,
 ): Promise<void> {
   const collectedAt = new Date().toISOString();
+  if (scope === 'full') {
+    check(
+      await db.from('account_daily').upsert({
+        platform,
+        snapshot_date: date,
+        followers: snap.account.followers,
+        total_views: snap.account.totalViews,
+        views_day: snap.account.viewsDay,
+        collected_at: collectedAt,
+      }, { onConflict: 'platform,snapshot_date' }),
+      'account_daily',
+    );
+    for (const c of snap.viewsDayCorrections ?? []) {
+      check(
+        await db.from('account_daily').update({ views_day: c.viewsDay })
+          .eq('platform', platform).eq('snapshot_date', c.date),
+        'account_daily 보정',
+      );
+    }
+  }
   check(
-    await db.from('account_daily').upsert({
+    await db.from('account_hourly').insert({
       platform,
-      snapshot_date: date,
+      captured_at: collectedAt,
       followers: snap.account.followers,
       total_views: snap.account.totalViews,
-      views_day: snap.account.viewsDay,
-      collected_at: collectedAt,
-    }, { onConflict: 'platform,snapshot_date' }),
-    'account_daily',
+    }),
+    'account_hourly',
   );
-  for (const c of snap.viewsDayCorrections ?? []) {
-    check(
-      await db.from('account_daily').update({ views_day: c.viewsDay })
-        .eq('platform', platform).eq('snapshot_date', c.date),
-      'account_daily 보정',
-    );
-  }
   if (snap.posts.length === 0) return;
 
   const saved = check(
@@ -49,21 +65,25 @@ export async function saveSnapshot(
     'posts',
   );
   const idOf = new Map((saved ?? []).map((row: { id: number; external_id: string }) => [row.external_id, row.id]));
+  const values = (p: PostSnapshot) => ({ views: p.views, likes: p.likes, comments: p.comments, shares: p.shares });
 
+  if (scope === 'full') {
+    check(
+      await db.from('post_daily').upsert(
+        snap.posts.map((p) => ({ post_id: idOf.get(p.externalId), snapshot_date: date, ...values(p), collected_at: collectedAt })),
+        { onConflict: 'post_id,snapshot_date' },
+      ),
+      'post_daily',
+    );
+  }
+  const hourlySince = Date.parse(collectedAt) - SCOPE_DAYS.recent * 86_400_000;
+  const young = snap.posts.filter((p) => Date.parse(p.publishedAt) >= hourlySince);
+  if (young.length === 0) return;
   check(
-    await db.from('post_daily').upsert(
-      snap.posts.map((p) => ({
-        post_id: idOf.get(p.externalId),
-        snapshot_date: date,
-        views: p.views,
-        likes: p.likes,
-        comments: p.comments,
-        shares: p.shares,
-        collected_at: collectedAt,
-      })),
-      { onConflict: 'post_id,snapshot_date' },
+    await db.from('post_hourly').insert(
+      young.map((p) => ({ post_id: idOf.get(p.externalId), captured_at: collectedAt, ...values(p) })),
     ),
-    'post_daily',
+    'post_hourly',
   );
 }
 

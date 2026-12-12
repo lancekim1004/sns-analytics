@@ -1,5 +1,5 @@
 import type { Collector, PostSnapshot } from './types.ts';
-import { TRACK_DAYS } from './types.ts';
+import { SCOPE_DAYS } from './types.ts';
 
 const API = 'https://www.googleapis.com/youtube/v3';
 const MAX_PAGES = 20;
@@ -29,8 +29,8 @@ function durationSeconds(iso: string): number {
 
 // 업로드 목록은 최신순이다. 날짜가 있는 항목이 모두 기준일보다 오래된 쪽이 나오면 멈춘다.
 // 비공개·삭제 영상은 날짜가 없어서 판단에서 뺀다.
-async function recentVideoIds(uploads: string, key: string, warnings: string[]): Promise<string[]> {
-  const cutoff = Date.now() - TRACK_DAYS * 86_400_000;
+async function recentVideoIds(uploads: string, days: number, key: string, warnings: string[]): Promise<string[]> {
+  const cutoff = Date.now() - days * 86_400_000;
   const ids = new Set<string>();
   let pageToken: string | undefined;
   for (let page = 0; page < MAX_PAGES; page++) {
@@ -57,7 +57,7 @@ async function recentVideoIds(uploads: string, key: string, warnings: string[]):
   return [...ids];
 }
 
-export const collectYouTube: Collector = async ({ secret }) => {
+export const collectYouTube: Collector = async ({ secret, scope }) => {
   const key = secret('YOUTUBE_API_KEY');
   const channel = Deno.env.get('YOUTUBE_CHANNEL');
   if (!channel) throw new Error('비밀 값 YOUTUBE_CHANNEL 이(가) 설정되지 않음');
@@ -69,7 +69,7 @@ export const collectYouTube: Collector = async ({ secret }) => {
   const ch = channelBody.items?.[0];
   if (!ch) throw new Error(`YouTube 채널을 찾지 못함: ${channel}`);
 
-  const ids = await recentVideoIds(ch.contentDetails.relatedPlaylists.uploads, key, warnings);
+  const ids = await recentVideoIds(ch.contentDetails.relatedPlaylists.uploads, SCOPE_DAYS[scope], key, warnings);
   const posts: PostSnapshot[] = [];
   for (let i = 0; i < ids.length; i += 50) {
     const body = await call('videos', {

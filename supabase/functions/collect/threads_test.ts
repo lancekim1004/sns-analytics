@@ -2,7 +2,7 @@
 // 쓰레드 API 응답을 흉내 낸 가짜 fetch 로 연결과 수집을 확인한다(네트워크를 쓰지 않는다).
 import { assert, assertEquals, assertMatch, assertRejects } from 'jsr:@std/assert@1';
 import { collectThreads, connectThreads, type ConnectDeps } from './threads.ts';
-import type { CollectorContext, StoredToken } from './types.ts';
+import type { CollectorContext, Scope, StoredToken } from './types.ts';
 
 const DAY = 86_400_000;
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
@@ -37,10 +37,11 @@ function mockFetch(routes: Record<string, Route>) {
 const SECRETS = { THREADS_APP_ID: '222', THREADS_APP_SECRET: 'THSECRET' };
 const READ = ['threads_basic', 'threads_manage_insights'];
 
-function makeCtx(stored: StoredToken | null) {
+function makeCtx(stored: StoredToken | null, scope: Scope = 'full') {
   const saved: StoredToken[] = [];
   const ctx: CollectorContext = {
     today: '2026-12-13',
+    scope,
     secret: (name) => { if (!(name in SECRETS)) throw new Error(`비밀 값 ${name} 없음`); return SECRETS[name as keyof typeof SECRETS]; },
     loadToken: () => Promise.resolve(saved.at(-1) ?? stored),
     saveToken: (t) => { saved.push(t); return Promise.resolve(); },
@@ -296,6 +297,18 @@ Deno.test('코드 교환 오류 메시지에서 앱 시크릿을 가린다', asy
     assertEquals(res.status, 400);
     assert(!body.includes('THSECRET'), body);
     assertMatch(body, /bad secret \*\*\*/);
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('매시간 수집은 7일 안의 글만 목록으로 받는다', async () => {
+  const m = mockFetch(routes());
+  try {
+    const { ctx } = makeCtx(storedToken(), 'recent');
+    await collectThreads(ctx);
+    const list = m.calls.find((c) => c.url.pathname === '/v1.0/me/threads')!;
+    assertEquals(Number(list.url.searchParams.get('since')), Math.floor((Date.now() - 7 * DAY) / 1000));
   } finally {
     m.restore();
   }

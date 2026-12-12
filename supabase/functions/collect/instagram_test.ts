@@ -2,7 +2,7 @@
 // 메타 API 응답을 흉내 낸 가짜 fetch 로 수집기를 확인한다(네트워크를 쓰지 않는다).
 import { assert, assertEquals, assertMatch } from 'jsr:@std/assert@1';
 import { collectInstagram } from './instagram.ts';
-import type { CollectorContext, StoredToken } from './types.ts';
+import type { CollectorContext, Scope, StoredToken } from './types.ts';
 
 const DAY = 86_400_000;
 const iso = (msAgo: number) => new Date(Date.now() - msAgo).toISOString();
@@ -35,10 +35,11 @@ function withEnv(vars: Record<string, string>, fn: () => Promise<void>) {
 }
 
 // 비밀 값과 Vault 를 흉내 낸다.
-function makeCtx(secrets: Record<string, string>, stored: StoredToken | null = null) {
+function makeCtx(secrets: Record<string, string>, stored: StoredToken | null = null, scope: Scope = 'full') {
   const saved: StoredToken[] = [];
   const ctx: CollectorContext = {
     today: '2026-12-13',
+    scope,
     secret: (name) => { if (!(name in secrets)) throw new Error(`비밀 값 ${name} 없음`); return secrets[name]; },
     loadToken: () => Promise.resolve(saved.at(-1) ?? stored),
     saveToken: (t) => { saved.push(t); return Promise.resolve(); },
@@ -306,5 +307,25 @@ Deno.test('목록: 맨 위 고정된 옛 글이 있어도 다음 쪽을 계속 �
     const ids = snap.posts.map((p) => p.externalId);
     assert(ids.includes('b0') && !ids.includes('b1') && !ids.includes('old-pinned'));
     assertEquals(m.calls.filter((u) => u.pathname.endsWith('/1784/media')).length, 2);
+  } finally { m.restore(); }
+});
+
+Deno.test('매시간 수집은 7일 안의 글과 팔로워만 읽고 하루 조회수는 읽지 않는다', async () => {
+  const m = mockFetch(routes({
+    '/1784/media': () => ({
+      data: [
+        { id: 'm1', media_type: 'IMAGE', media_product_type: 'FEED', permalink: 'https://instagram.example/p/1', timestamp: iso(1 * DAY) },
+        { id: 'm8', media_type: 'IMAGE', media_product_type: 'FEED', permalink: 'https://instagram.example/p/8', timestamp: iso(8 * DAY) },
+      ],
+    }),
+  }));
+  const { ctx } = makeCtx(APP, await storedToken(), 'recent');
+  try {
+    const snap = await collectInstagram(ctx);
+    assertEquals(snap.posts.map((p) => p.externalId), ['m1']);
+    assertEquals(snap.account.followers, 321);
+    assertEquals(snap.account.viewsDay, null);
+    assertEquals(snap.viewsDayCorrections, []);
+    assert(!m.calls.some((u) => u.pathname.endsWith('/1784/insights')), '계정 하루 조회수를 부르지 않음');
   } finally { m.restore(); }
 });
