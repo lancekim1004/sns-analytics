@@ -135,7 +135,10 @@ export async function connectYouTube(url: URL, deps: ConnectDeps): Promise<Respo
     });
     return text(`유튜브 연결 완료: ${ch.snippet?.title ?? ch.id}\n이 창은 닫아도 됩니다.`);
   } catch (e) {
-    return text(`유튜브 연결 실패: ${deps.redact(e instanceof Error ? e.message : String(e))}`, 400);
+    // 사람이 화면 문장을 옮겨 적지 않아도 함수 기록에서 이유를 볼 수 있게 남긴다(비밀 값은 가린다).
+    const reason = deps.redact(e instanceof Error ? e.message : String(e));
+    console.error(`유튜브 연결 실패: ${reason}`);
+    return text(`유튜브 연결 실패: ${reason}`, 400);
   }
 }
 
