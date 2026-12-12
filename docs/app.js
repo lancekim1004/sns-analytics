@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=03d52db682';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=a36481caba';
 import {
-  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
-} from './metrics.js?v=03d52db682';
-import { mountLineChart } from './chart.js?v=03d52db682';
+  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
+} from './metrics.js?v=a36481caba';
+import { mountLineChart } from './chart.js?v=a36481caba';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -111,6 +111,122 @@ async function refresh(notice = []) {
   } catch (e) {
     app.innerHTML = `<div class="warn">불러오지 못했습니다: ${esc(e.message)}</div>`;
   }
+}
+
+// ---------- 알림 (웹 푸시) ----------
+// 아이폰은 홈 화면에 추가한 앱에서만 웹 푸시를 받을 수 있다 - webkit.org/blog/13878/web-push-for-web-apps-on-ios-and-ipados/
+// 구독 정보는 알림 함수가 받아 대시보드가 읽을 수 없는 표에 둔다. 서버는 로그인한 소유자인지 확인한다.
+const NOTIFY_URL = `${SUPABASE_URL}/functions/v1/notify`;
+const swReady = 'serviceWorker' in navigator ? navigator.serviceWorker.register('sw.js').catch(() => null) : Promise.resolve(null);
+const push = { status: 'checking', message: '', busy: false, key: null, reg: null, synced: false };
+
+function isIOS() {
+  return /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+}
+
+function isStandalone() {
+  return window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+}
+
+function keyBytes(base64url) {
+  const s = atob(base64url.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (base64url.length % 4)) % 4));
+  return Uint8Array.from(s, (c) => c.charCodeAt(0));
+}
+
+async function authHeaders() {
+  const { data } = await db.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error('로그인이 풀렸어요. 다시 로그인해 주세요.');
+  return { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+}
+
+async function callNotify(path, body) {
+  const res = await fetch(`${NOTIFY_URL}/${path}`, { method: 'POST', headers: await authHeaders(), body: JSON.stringify(body ?? {}) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok && res.status !== 502) throw new Error(data.error ?? `HTTP ${res.status}`);
+  return data;
+}
+
+async function checkPush() {
+  if (!('serviceWorker' in navigator) || !('PushManager' in window) || !('Notification' in window)) {
+    push.status = isIOS() && !isStandalone() ? 'ios-browser' : 'unsupported';
+    return;
+  }
+  if (Notification.permission === 'denied') {
+    push.status = 'denied';
+    return;
+  }
+  push.reg = await swReady;
+  if (!push.reg) {
+    push.status = 'unsupported';
+    return;
+  }
+  // 버튼을 누른 순간 바로 구독을 요청할 수 있게 열쇠를 미리 받아 둔다(아이폰은 누른 직후에만 허락 창을 띄운다).
+  if (!push.key) {
+    const res = await fetch(`${NOTIFY_URL}/key`).catch(() => null);
+    push.key = res?.ok ? (await res.json()).publicKey : null;
+  }
+  const sub = await push.reg.pushManager.getSubscription();
+  push.status = sub && Notification.permission === 'granted' ? 'on' : 'off';
+  // 서버 기록이 사라졌을 때를 대비해 열 때마다 한 번 다시 등록한다.
+  if (sub && push.status === 'on' && !push.synced) {
+    push.synced = true;
+    callNotify('subscribe', sub.toJSON()).catch(() => {});
+  }
+}
+
+async function enablePush() {
+  if (!push.reg || !push.key) {
+    push.message = '알림 준비가 아직 안 됐어요. 잠시 뒤 다시 눌러 주세요.';
+    return;
+  }
+  try {
+    const sub = await push.reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: keyBytes(push.key) });
+    await callNotify('subscribe', sub.toJSON());
+    push.synced = true;
+    push.message = '알림을 켰어요. 시험 알림을 보내 보세요.';
+  } catch (e) {
+    push.message = Notification.permission === 'denied' ? '' : `알림을 켜지 못했어요: ${e.message}`;
+  }
+  await checkPush();
+}
+
+async function sendTestPush() {
+  try {
+    const r = await callNotify('test');
+    if (!r.devices) push.message = '등록된 기기가 없어요. 알림 켜기를 다시 눌러 주세요.';
+    else if (r.ok) push.message = '시험 알림을 보냈어요. 1분 안에 오지 않으면 알려 주세요.';
+    else push.message = `보내지 못했어요: ${r.errors?.[0] ?? '이유 모름'}`;
+  } catch (e) {
+    push.message = `보내지 못했어요: ${e.message}`;
+  }
+}
+
+function pushCardInner() {
+  const text = {
+    checking: '알림 상태를 확인하는 중이에요.',
+    'ios-browser': '아이폰은 홈 화면에 추가한 앱에서만 알림을 받을 수 있어요. 홈 화면의 SNS 분석 아이콘으로 열어 주세요.',
+    unsupported: '이 브라우저는 알림을 받을 수 없어요.',
+    denied: '알림이 막혀 있어요. 기기 설정의 알림에서 SNS 분석을 찾아 알림을 허용해 주세요.',
+    off: '새 글 급상승, 수집 고장, 월요일 주간 요약, 첫 기록을 알려 드려요. 밤 11시부터 아침 8시까지는 고장 알림만 와요.',
+    on: '알림이 켜져 있어요. 알림은 가끔 늦거나 빠질 수 있어서, 고장은 홈 위쪽 경고에도 계속 떠요.',
+  }[push.status];
+  const busy = push.busy ? ' disabled' : '';
+  const button = push.status === 'off'
+    ? `<button type="button" class="icon-btn" data-action="push-on"${busy}>알림 켜기</button>`
+    : push.status === 'on' ? `<button type="button" class="icon-btn" data-action="push-test"${busy}>${push.busy ? '보내는 중…' : '시험 알림 보내기'}</button>` : '';
+  return `<h2 class="section-title">알림</h2><p class="note">${esc(text)}</p>
+    ${push.message ? `<p class="note">${esc(push.message)}</p>` : ''}${button ? `<div class="push-actions">${button}</div>` : ''}`;
+}
+
+function paintPushCard() {
+  const card = app.querySelector('#push-card');
+  if (card) card.innerHTML = pushCardInner();
+}
+
+async function refreshPushCard() {
+  await checkPush().catch(() => { push.status = 'unsupported'; });
+  paintPushCard();
 }
 
 // ---------- 지금 수집 ----------
@@ -277,7 +393,8 @@ function renderHome() {
       <div><h1>오늘의 요약</h1><div class="sub">${empty ? '기록 없음' : `${esc(shortDate(s.endDate))} 수집 기준`}</div></div>
       <button class="icon-btn" data-action="collect"${state.collecting ? ' disabled' : ''}>${state.collecting ? '수집 중…' : '지금 수집'}</button>
     </header>${noticeHtml()}`;
-  const foot = `<footer class="foot"><span>${esc(lastCollectedText(health))}</span>
+  const pushCard = `<div class="card" id="push-card">${pushCardInner()}</div>`;
+  const foot = `${pushCard}<footer class="foot"><span>${esc(lastCollectedText(health))}</span>
     <button type="button" class="text-btn" data-action="logout">로그아웃</button></footer>`;
   if (empty) {
     app.innerHTML = `${header}
@@ -367,7 +484,7 @@ function renderPosts() {
     </button>`).join('');
   const hint = firstDayMode
     ? '<p class="note hint">게시하고 24시간 무렵에 받은 조회수 그대로예요. 시간별 기록이 30일 뒤 지워져서 최근 30일 글만 있어요.</p>'
-    : ranked.length && ranked.every((p) => !p.multiple)
+    : ranked.some((p) => !NO_MULTIPLE_PLATFORMS.includes(p.platform)) && ranked.every((p) => !p.multiple)
       ? `<p class="note hint">"평소의 몇 배" 표시는 같은 플랫폼 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p>` : '';
   app.innerHTML = `
     <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} ${firstDayMode ? '게시 후 24시간 조회수 순' : '조회수 순'} · 누르면 자세히</div></div></header>
@@ -379,6 +496,7 @@ function renderPosts() {
 }
 
 function multipleCardHtml(post, m) {
+  if (NO_MULTIPLE_PLATFORMS.includes(post.platform)) return '';
   const name = PLATFORM_NAME[post.platform];
   if (!m) {
     return `<div class="card"><h2 class="section-title">평소 대비</h2>
@@ -595,6 +713,7 @@ function render() {
     const host = app.querySelector(`[data-chart="${slot}"]`);
     if (host) mountLineChart(host, spec);
   }
+  if (app.querySelector('#push-card')) refreshPushCard();
 }
 
 function closeDetail() {
@@ -640,6 +759,15 @@ app.addEventListener('click', async (e) => {
     else closeDetail();
   } else if (el.dataset.action === 'collect') {
     await collectNow();
+  } else if (el.dataset.action === 'push-on' || el.dataset.action === 'push-test') {
+    // 아이폰은 누른 직후에만 알림 허락 창을 띄우므로 구독 요청을 기다림 없이 바로 시작한다.
+    const work = el.dataset.action === 'push-on' ? enablePush() : sendTestPush();
+    push.busy = true;
+    push.message = '';
+    paintPushCard();
+    await work;
+    push.busy = false;
+    paintPushCard();
   } else if (el.dataset.action === 'logout') {
     await db.auth.signOut();
   }

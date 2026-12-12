@@ -145,6 +145,17 @@ test('평소 대비 배율은 올린 지 같은 날수일 때의 평균과 비�
   assert.equal(m.value, 3);
 });
 
+test('유튜브 글에는 평소 대비 배율을 매기지 않는다', () => {
+  const ds = buildDataset({ accountRows: [], postRows: [
+    post(1, '2026-12-10', { 2: 300 }, 'youtube'),
+    post(2, '2026-12-01', { 2: 100 }, 'youtube'),
+    post(3, '2026-12-02', { 2: 50 }, 'youtube'),
+    post(4, '2026-12-03', { 2: 150 }, 'youtube'),
+  ] });
+  assert.equal(postMultiple(ds, ds.posts[0]), null);
+  assert.equal(rankPosts(ds, 90, NOW).every((p) => p.multiple === null), true);
+});
+
 test('같은 날수 비교 대상이 모자라면 더 오래된 글들의 현재 평균과 비교하고, 그것도 모자라면 비운다', () => {
   const ds = buildDataset({ accountRows: [], postRows: [
     post(1, '2026-12-19', { 1: 60 }),

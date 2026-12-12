@@ -273,7 +273,11 @@ function mean(values) {
 // 공정하게 비교하려고 먼저 "올린 지 같은 날수일 때"의 조회수끼리 비교한다(basis 'same-age').
 // 그런 글이 MIN_PEERS 개보다 적으면, 이 글보다 오래 올라가 있던 글들의 현재 조회수 평균과 비교한다
 // (basis 'older', 새 글에 불리한 비교). 그것도 모자라면 null.
+// 유튜브는 보여 주지 않는다. 유튜브 정책 안내서가 "평균이나 비율로 만든 점수"를 금지 예로 든다.
+export const NO_MULTIPLE_PLATFORMS = ['youtube'];
+
 export function postMultiple(ds, post) {
+  if (NO_MULTIPLE_PLATFORMS.includes(post.platform)) return null;
   const latest = latestSnapshot(post);
   if (latest?.views == null) return null;
   const age = daysBetween(publishedDay(post), latest.date);

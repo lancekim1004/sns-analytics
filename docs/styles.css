@@ -174,3 +174,5 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .table-view th, .table-view td { text-align: right; padding: 6px 4px; border-top: 1px solid var(--line); }
 .table-view th:first-child, .table-view td:first-child { text-align: left; }
 .table-view th { font-weight: 600; color: var(--text-2); }
+
+.push-actions { margin-top: 12px; }
