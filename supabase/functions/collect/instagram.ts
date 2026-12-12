@@ -1,12 +1,18 @@
-// 인스타그램 수집기 (Instagram API with Unified Login, graph.facebook.com).
-// 토큰: 메타 앱 대시보드에서 발급한 시스템 사용자 토큰을 Supabase 비밀 값 INSTAGRAM_TOKEN 에 넣는다.
-// 권한: instagram_basic, instagram_manage_insights (읽기 전용). 이 밖의 권한이 있으면 토큰을 쓰지 않는다.
+// 인스타그램 수집기 (Instagram API with Facebook Login, graph.facebook.com).
+// 토큰: 사람이 그래프 API 탐색기에서 받은 사용자 토큰을 비밀 값 INSTAGRAM_TOKEN 에 한 번 넣는다.
+//   수집기가 60일짜리로 바꿔 Vault 에 두고, 그 뒤로는 만료 전에 스스로 갱신한다.
+//   INSTAGRAM_TOKEN 이 바뀌면(재발급) 새 토큰으로 갈아탄다.
+// 권한: 읽기 전용 네 개(ALLOWED_SCOPES)와 기본 프로필만. 이 밖의 권한이 있으면 토큰을 쓰지 않는다.
 // 확인한 공식 문서 (2026-12):
-//   Unified Login: 새 연동에 권장, 비즈니스 포트폴리오 필요, 호스트 graph.facebook.com (v27.0)
-//   계정 ID: GET /me/assigned_instagram_accounts?fields=id,username       - unified-login/authentication
-//   계정 인사이트 views: period=day, metric_type=total_value, since/until, 최대 48시간 지연 - instagram-user/insights
-//   게시글 인사이트 views, shares (피드·릴스)                              - instagram-media/insights
-import type { Collector, PostFormat, PostSnapshot } from './types.ts';
+//   페이스북 페이지 연결 필수, 권한 instagram_basic, instagram_manage_insights,
+//   pages_show_list, pages_read_engagement                   - instagram-platform/overview, get-started
+//   GET /me/accounts → /{page}?fields=instagram_business_account - instagram-api-with-facebook-login/get-started
+//   단기 토큰 → 장기 토큰: GET /oauth/access_token?grant_type=fb_exchange_token (서버에서만)
+//   장기 토큰 약 60일, "만료 전에 갱신할 수 있음"               - facebook-login/guides/access-tokens/get-long-lived
+//   토큰 정보: GET /debug_token (scopes, expires_at, data_access_expires_at)
+//   appsecret_proof = HMAC-SHA256(key=앱 시크릿, 토큰)          - graph-api/securing-requests
+//   게시글 인사이트 views, shares, 최대 48시간 지연              - instagram-media/insights
+import type { Collector, CollectorContext, PostFormat, PostSnapshot, StoredToken } from './types.ts';
 import { TRACK_DAYS } from './types.ts';
 
 const GRAPH = 'https://graph.facebook.com/v27.0';
@@ -15,11 +21,19 @@ const MAX_PAGES = 20;
 const INSIGHT_CONCURRENCY = 4;
 // 계정 조회수는 최대 48시간 늦게 확정된다. 지난 이틀 치를 매일 다시 받아 고친다.
 const CORRECTION_DAYS = 2;
-// 읽기 권한만 허용한다.
-export const ALLOWED_SCOPES = ['instagram_basic', 'instagram_manage_insights'];
+// 만료까지 이보다 적게 남았고, 마지막 갱신에서 이만큼 지났으면 갱신한다.
+const REFRESH_WHEN_LEFT_MS = 50 * DAY_MS;
+const REFRESH_MIN_AGE_MS = 25 * 3_600_000;
+
+export const REQUIRED_SCOPES = ['instagram_basic', 'instagram_manage_insights', 'pages_show_list', 'pages_read_engagement'];
+// public_profile 은 페이스북 로그인에 항상 붙는 기본 프로필(이름) 읽기 권한이다.
+export const ALLOWED_SCOPES = [...REQUIRED_SCOPES, 'public_profile'];
 
 const MEDIA_FIELDS_FULL = 'id,caption,media_type,media_product_type,permalink,timestamp,like_count,comments_count';
 const MEDIA_FIELDS_BASIC = 'id,media_type,permalink,timestamp,like_count,comments_count';
+
+const NOT_CONNECTED = '인스타그램이 아직 연결되지 않음: 안내서대로 받은 토큰을 Supabase 비밀 값 INSTAGRAM_TOKEN 에 넣어 주세요';
+const EXPIRED = '인스타그램 토큰이 만료되었거나 폐기됨: 새 토큰을 받아 Supabase 비밀 값 INSTAGRAM_TOKEN 을 바꿔 주세요';
 
 export class GraphError extends Error {
   constructor(readonly path: string, readonly status: number, readonly code: number | undefined, message: string) {
@@ -27,35 +41,164 @@ export class GraphError extends Error {
   }
 }
 
-// 앱 시크릿이 있으면 appsecret_proof 를 붙인다. 메타 앱에서 "앱 시크릿 요구"를 켜 두면
-// 토큰만 새어 나가서는 API 를 부를 수 없다.
-async function proofOf(token: string, appSecret: string): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(appSecret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(token)));
+async function hmacHex(key: string, message: string): Promise<string> {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(message)));
   return [...sig].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+async function sha256Hex(text: string): Promise<string> {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+// deno-lint-ignore no-explicit-any
+async function getJson(path: string, params: Record<string, string>): Promise<any> {
+  const url = new URL(`${GRAPH}/${path}`);
+  for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
+  const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok || body?.error) {
+    const code = body?.error?.code;
+    if (code === 190) throw new GraphError(path, res.status, code, EXPIRED);
+    throw new GraphError(path, res.status, code, body?.error?.message ?? 'unknown error');
+  }
+  return body;
+}
+
+interface App {
+  id: string;
+  secret: string;
+}
+
+// ---------- 토큰 ----------
+interface TokenInfo {
+  scopes: string[];
+  expiresAt: string;
+}
+
+// 토큰의 권한과 만료를 메타에 물어본다. 다른 앱 토큰, 무효 토큰, 권한 이상은 여기서 막는다.
+async function inspect(app: App, token: string): Promise<TokenInfo> {
+  const body = await getJson('debug_token', { input_token: token, access_token: `${app.id}|${app.secret}` });
+  const d = body.data ?? {};
+  if (d.is_valid !== true) throw new Error(EXPIRED);
+  if (String(d.app_id) !== app.id) throw new Error('INSTAGRAM_TOKEN 이 이 앱(sns-analytics)에서 받은 토큰이 아님: 그래프 API 탐색기에서 앱을 sns-analytics 로 골라 다시 받아 주세요');
+  const scopes: string[] = d.scopes ?? [];
+  const extra = scopes.filter((s) => !ALLOWED_SCOPES.includes(s));
+  if (extra.length) {
+    throw new Error(`토큰에 읽기 외 권한(${extra.join(', ')})이 있어 사용하지 않음: 안내서의 폐기 방법으로 끊고 읽기 권한 네 개만으로 다시 받아 주세요`);
+  }
+  const missing = REQUIRED_SCOPES.filter((s) => !scopes.includes(s));
+  if (missing.length) throw new Error(`토큰에 필요한 권한(${missing.join(', ')})이 빠져 있음: 권한을 추가해 다시 받아 주세요`);
+  // 토큰 만료와 데이터 접근 만료 중 이른 쪽. 0 은 기한 없음.
+  const ends = [d.expires_at, d.data_access_expires_at].filter((t) => typeof t === 'number' && t > 0) as number[];
+  return { scopes, expiresAt: ends.length ? new Date(Math.min(...ends) * 1000).toISOString() : 'infinity' };
+}
+
+async function exchange(app: App, token: string): Promise<string> {
+  const body = await getJson('oauth/access_token', {
+    grant_type: 'fb_exchange_token',
+    client_id: app.id,
+    client_secret: app.secret,
+    fb_exchange_token: token,
+  });
+  if (!body.access_token) throw new Error('토큰 교환 응답에 access_token 이 없음');
+  return body.access_token;
+}
+
+async function saveWithRetry(ctx: CollectorContext, token: StoredToken) {
+  try {
+    await ctx.saveToken(token);
+  } catch {
+    try {
+      await ctx.saveToken(token);
+    } catch (e) {
+      throw new Error(`갱신한 토큰을 저장하지 못함 (다음 실행 때 다시 시도): ${e instanceof Error ? e.message : String(e)}`);
+    }
+  }
+}
+
+function seedOf(ctx: CollectorContext): string | null {
+  try {
+    return ctx.secret('INSTAGRAM_TOKEN');
+  } catch {
+    return null;
+  }
+}
+
+// 이번 실행에 쓸 토큰을 정한다. 새로 넣은 토큰이면 60일짜리로 바꿔 저장하고,
+// 저장된 토큰이면 만료가 다가올 때 갱신한다.
+async function usableToken(ctx: CollectorContext, app: App, warnings: string[]): Promise<string> {
+  const seed = seedOf(ctx);
+  const stored = await ctx.loadToken();
+  const seedHash = seed ? await sha256Hex(seed) : undefined;
+  const now = new Date();
+
+  if (seed && seedHash !== stored?.seedHash) {
+    let token = seed;
+    try {
+      token = await exchange(app, seed);
+    } catch (e) {
+      warnings.push(`넣어 주신 토큰을 60일짜리로 바꾸지 못해 그대로 씀: ${e instanceof Error ? e.message : String(e)}`);
+    }
+    const info = await inspect(app, token);
+    await saveWithRetry(ctx, {
+      accessToken: token, userId: '', username: null, scopes: info.scopes,
+      expiresAt: info.expiresAt, refreshedAt: now.toISOString(), seedHash,
+    });
+    return token;
+  }
+
+  if (!stored) throw new Error(NOT_CONNECTED);
+  const info = await inspect(app, stored.accessToken);
+  const due = info.expiresAt !== 'infinity'
+    && Date.parse(info.expiresAt) - now.getTime() < REFRESH_WHEN_LEFT_MS
+    && now.getTime() - Date.parse(stored.refreshedAt) >= REFRESH_MIN_AGE_MS;
+  if (!due) {
+    if (info.expiresAt !== stored.expiresAt || info.scopes.join() !== stored.scopes.join()) {
+      await saveWithRetry(ctx, { ...stored, ...info });
+    }
+    return stored.accessToken;
+  }
+  try {
+    const fresh = await exchange(app, stored.accessToken);
+    const freshInfo = await inspect(app, fresh);
+    await saveWithRetry(ctx, { ...stored, accessToken: fresh, ...freshInfo, refreshedAt: now.toISOString() });
+    return fresh;
+  } catch (e) {
+    if (e instanceof Error && e.message.startsWith('갱신한 토큰을 저장하지 못함')) throw e;
+    warnings.push(`토큰 자동 갱신 실패, 기존 토큰으로 수집함: ${e instanceof Error ? e.message : String(e)}`);
+    await saveWithRetry(ctx, { ...stored, ...info, refreshedAt: now.toISOString() });
+    return stored.accessToken;
+  }
+}
+
+// ---------- API ----------
 // deno-lint-ignore no-explicit-any
 type Graph = (path: string, params?: Record<string, string>) => Promise<any>;
 
-function graphClient(token: string, proof: string | null): Graph {
-  return async (path, params = {}) => {
-    const url = new URL(`${GRAPH}/${path}`);
-    for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-    url.searchParams.set('access_token', token);
-    if (proof) url.searchParams.set('appsecret_proof', proof);
-    const res = await fetch(url, { signal: AbortSignal.timeout(20_000) });
-    const body = await res.json().catch(() => ({}));
-    if (!res.ok || body?.error) {
-      const code = body?.error?.code;
-      // 190: 토큰이 만료·폐기됨. 사람이 할 일을 바로 알 수 있게 바꿔 말한다.
-      if (code === 190) {
-        throw new GraphError(path, res.status, code, '토큰이 만료되었거나 폐기됨: 새 토큰을 발급해 Supabase 비밀 값 INSTAGRAM_TOKEN 을 바꿔 주세요');
-      }
-      throw new GraphError(path, res.status, code, body?.error?.message ?? 'unknown error');
-    }
-    return body;
-  };
+// 모든 호출에 appsecret_proof 를 붙인다. 메타 앱에서 "앱 시크릿 요구"를 켜 두면
+// 토큰만 새어 나가서는 API 를 부를 수 없다.
+async function graphClient(app: App, token: string): Promise<Graph> {
+  const proof = await hmacHex(app.secret, token);
+  return (path, params = {}) => getJson(path, { ...params, access_token: token, appsecret_proof: proof });
+}
+
+async function accountId(graph: Graph, wanted: string | undefined): Promise<string> {
+  const body = await graph('me/accounts', { fields: 'name,instagram_business_account{id,username}', limit: '100' });
+  const accounts: { id: string; username?: string }[] = (body.data ?? [])
+    .map((p: { instagram_business_account?: { id: string; username?: string } }) => p.instagram_business_account)
+    .filter(Boolean);
+  if (wanted) {
+    const hit = accounts.find((a) => a.username === wanted.replace(/^@/, ''));
+    if (!hit) throw new Error(`토큰으로 볼 수 있는 인스타그램 계정 중 ${wanted} 이(가) 없음`);
+    return hit.id;
+  }
+  if (accounts.length === 1) return accounts[0].id;
+  if (accounts.length === 0) {
+    throw new Error('토큰으로 볼 수 있는 페이지에 연결된 인스타그램 계정이 없음: 인스타그램이 페이스북 페이지에 연결됐는지, 토큰을 받을 때 그 페이지를 골랐는지 확인해 주세요');
+  }
+  throw new Error('인스타그램 계정이 여러 개 보임: Supabase 비밀 값 INSTAGRAM_ACCOUNT 에 수집할 사용자 이름을 넣어 주세요');
 }
 
 interface Media {
@@ -81,40 +224,6 @@ function titleOf(caption: string | undefined): string | null {
   return caption?.split('\n').map((l) => l.trim()).find(Boolean) ?? null;
 }
 
-// ---------- 권한·계정 ----------
-// 토큰에 읽기 외 권한이 있으면 쓰지 않는다. 권한 목록을 못 읽으면 경고만 남긴다.
-async function checkScopes(graph: Graph, warnings: string[]): Promise<void> {
-  let body;
-  try {
-    body = await graph('me/permissions');
-  } catch (e) {
-    if (e instanceof GraphError && e.code === 190) throw e;
-    warnings.push(`토큰 권한 목록을 확인하지 못함: ${e instanceof Error ? e.message : String(e)}`);
-    return;
-  }
-  const granted: string[] = (body.data ?? [])
-    .filter((p: { status?: string }) => p.status === 'granted')
-    .map((p: { permission: string }) => p.permission);
-  const extra = granted.filter((p) => !ALLOWED_SCOPES.includes(p));
-  if (extra.length) {
-    throw new Error(`토큰에 읽기 외 권한(${extra.join(', ')})이 있어 사용하지 않음: 이 토큰을 폐기하고 읽기 권한 두 개만으로 다시 발급해 주세요`);
-  }
-}
-
-async function accountId(graph: Graph, wanted: string | undefined): Promise<string> {
-  const body = await graph('me/assigned_instagram_accounts', { fields: 'id,username' });
-  const accounts: { id: string; username?: string }[] = body.data ?? [];
-  if (wanted) {
-    const hit = accounts.find((a) => a.username === wanted.replace(/^@/, ''));
-    if (!hit) throw new Error(`토큰에 연결된 인스타그램 계정 중 ${wanted} 이(가) 없음`);
-    return hit.id;
-  }
-  if (accounts.length === 1) return accounts[0].id;
-  if (accounts.length === 0) throw new Error('토큰에 연결된 인스타그램 계정이 없음: 토큰 발급 때 계정을 선택했는지 확인해 주세요');
-  throw new Error('토큰에 인스타그램 계정이 여러 개 연결됨: Supabase 비밀 값 INSTAGRAM_ACCOUNT 에 수집할 사용자 이름을 넣어 주세요');
-}
-
-// ---------- 게시글 ----------
 async function recentMedia(graph: Graph, igId: string, warnings: string[]): Promise<Media[]> {
   const cutoff = Date.now() - TRACK_DAYS * DAY_MS;
   let fields = MEDIA_FIELDS_FULL;
@@ -189,7 +298,6 @@ async function withInsights(graph: Graph, media: Media[], warnings: string[]): P
   return out;
 }
 
-// ---------- 계정 ----------
 // KST 하루(0시~24시) 동안의 계정 전체 조회수.
 async function dayViews(graph: Graph, igId: string, kstDay: string): Promise<number | null> {
   const since = Date.parse(`${kstDay}T00:00:00+09:00`) / 1000;
@@ -209,13 +317,12 @@ function addDays(date: string, days: number): string {
 
 export const collectInstagram: Collector = async (ctx) => {
   const warnings: string[] = [];
-  const token = ctx.secret('INSTAGRAM_TOKEN');
-  const appSecret = Deno.env.get('INSTAGRAM_APP_SECRET');
-  const graph = graphClient(token, appSecret ? await proofOf(token, appSecret) : null);
+  const app: App = { id: ctx.secret('INSTAGRAM_APP_ID'), secret: ctx.secret('INSTAGRAM_APP_SECRET') };
+  const token = await usableToken(ctx, app, warnings);
+  const graph = await graphClient(app, token);
 
-  await checkScopes(graph, warnings);
   const igId = await accountId(graph, Deno.env.get('INSTAGRAM_ACCOUNT'));
-  const me = await graph(igId, { fields: 'followers_count' });
+  const me = await graph(igId, { fields: 'username,followers_count' });
 
   // 오늘 줄의 하루 조회수 = 어제(KST) 하루 조회수. 지난 줄은 늦게 확정된 값으로 고친다.
   let viewsDay: number | null = null;

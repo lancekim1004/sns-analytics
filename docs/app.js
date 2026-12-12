@@ -122,7 +122,7 @@ function verdictHtml(s) {
 function tokenWarnings(tokens) {
   return tokens.map((t) => {
     const days = Math.floor((Date.parse(t.expires_at) - Date.now()) / 86_400_000);
-    if (days >= TOKEN_WARN_DAYS) return '';
+    if (!(days < TOKEN_WARN_DAYS)) return ''; // 만료 기한이 없으면(infinity) 경고하지 않는다
     const name = PLATFORM_NAME[t.platform];
     const label = days < 0 ? `${name} 연결이 만료됐어요` : `${name} 연결이 ${days === 0 ? '오늘' : `${days}일 뒤`} 만료돼요`;
     return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. 새 토큰을 발급해 Supabase 비밀 값에 넣어 주세요.</p></div>`;

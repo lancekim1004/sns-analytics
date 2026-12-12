@@ -25,7 +25,7 @@ Supabase 프로젝트 `sns-analytics` (ID `yjnauikzzpcarcvpxhmv`) 하나만 사�
 | `posts` | 게시글 목록 (제목, 링크, 게시 시각, 형식) | 플랫폼 + 플랫폼의 게시글 ID |
 | `post_daily` | 날짜별 게시글 조회수, 좋아요, 댓글, 공유 | 게시글 + 날짜 |
 | `collection_runs` | 수집 실행 기록 (시각, 플랫폼, 결과, 오류) | 실행마다 한 줄 |
-| `token_status` | 자동 갱신하는 토큰(쓰레드)의 만료 시각과 허용된 권한 (토큰 값은 없음) | 플랫폼 |
+| `token_status` | 자동 갱신하는 토큰(인스타그램, 쓰레드)의 만료 시각과 허용된 권한 (토큰 값은 없음) | 플랫폼 |
 
 빈 값(null)은 "플랫폼이 이 수치를 주지 않음"이라는 뜻이고 0과 다릅니다.
 
@@ -35,4 +35,4 @@ Supabase 프로젝트 `sns-analytics` (ID `yjnauikzzpcarcvpxhmv`) 하나만 사�
 - 로그인한 사용자도 `private.app_owner`에 등록된 소유자만 읽을 수 있습니다.
 - 대시보드에는 쓰기 권한이 없습니다. 쓰기는 수집기만 합니다.
 - API 키와 토큰은 Supabase 비밀 저장 공간에만 둡니다. 이 저장소에는 넣지 않습니다.
-- 인스타그램은 통합 로그인(Unified Login) 방식입니다. 메타에서 발급한 토큰을 Supabase 비밀 값 `INSTAGRAM_TOKEN`에 직접 넣습니다. 수집기는 매번 토큰 권한을 확인하고, 읽기 권한 두 개 외의 권한이 있으면 쓰지 않습니다. 폐기·재발급 방법은 `guides/setup-instagram.md`에 있습니다.
+- 인스타그램은 Facebook 로그인 방식(페이스북 페이지 연결 필요)입니다. 그래프 API 탐색기에서 받은 토큰을 Supabase 비밀 값 `INSTAGRAM_TOKEN`에 한 번 넣으면, 수집기가 60일짜리로 바꿔 Vault에 두고 만료 전에 갱신합니다. 앱 ID·시크릿은 `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`입니다. 수집기는 매번 토큰 권한을 확인하고, 읽기 권한 네 개 외의 권한이 있으면 쓰지 않습니다. 폐기·재발급 방법은 `guides/setup-instagram.md`에 있습니다.

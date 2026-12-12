@@ -33,8 +33,11 @@ export interface StoredToken {
   userId: string;
   username: string | null;
   scopes: string[];
+  // 만료 기한이 없는 토큰이면 'infinity'.
   expiresAt: string;
   refreshedAt: string;
+  // 사람이 비밀 값으로 넣은 원래 토큰의 해시. 비밀 값이 바뀌면 새 토큰으로 갈아탄다.
+  seedHash?: string;
 }
 
 export interface CollectorContext {
