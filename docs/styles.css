@@ -110,6 +110,8 @@ header.top .sub { font-size: 13px; color: var(--text-2); margin-top: 2px; }
 .post .title { font-size: 15px; font-weight: 600; margin: 4px 0 8px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .post .stats { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 13px; color: var(--text-2); }
 .post .stats b { color: var(--text); font-weight: 600; }
+.post .first-day { margin-top: 6px; font-size: 13px; color: var(--text-2); }
+.post .first-day b { color: var(--text); font-weight: 650; font-size: 15px; }
 
 form.login { display: grid; gap: 12px; margin-top: 18vh; }
 form.login h1 { font-size: 24px; margin: 0 0 8px; }

@@ -16,7 +16,8 @@
 - `supabase/migrations/` 데이터베이스 표, 보안 규칙, 예약 실행. 파일 이름 순서대로 적용합니다.
 - `supabase/functions/collect/` 수집기. 플랫폼마다 파일이 하나씩 있습니다.
 - `supabase/checks/rls_check.sql` 보안 규칙 점검. SQL 편집기에서 실행하면 오류 창에 "RLS-CHECK PASS"가 나옵니다. 데이터는 남지 않습니다.
-- `tests/` 대시보드 숫자 계산 시험. `node --test tests/metrics.test.mjs`로 실행합니다.
+- `tests/` 대시보드 숫자 계산과 파일 버전 시험. `node --test tests/*.test.mjs`로 실행합니다.
+- `scripts/stamp-version.mjs` 대시보드 파일 주소에 내용 기준 버전(`?v=…`)을 붙입니다. `docs/`를 고친 뒤 배포 전에 `node scripts/stamp-version.mjs`를 실행합니다. 잊으면 시험이 실패합니다.
 - `supabase/functions/collect/instagram_test.ts` 인스타그램 수집기 시험. `npx -y deno@latest test --allow-env supabase/functions/collect/instagram_test.ts`로 실행합니다. 메타 응답을 흉내 내서 네트워크를 쓰지 않습니다.
 - `guides/` 사람이 직접 하는 설정 안내.
 
@@ -30,9 +31,10 @@ Supabase 프로젝트 `sns-analytics` (ID `yjnauikzzpcarcvpxhmv`) 하나만 사�
 | --- | --- | --- |
 | `account_daily` | 날짜별 플랫폼 팔로워 수, 누적 조회수, 하루 조회수 | 플랫폼 + 날짜 |
 | `posts` | 게시글 목록 (제목, 링크, 게시 시각, 형식) | 플랫폼 + 플랫폼의 게시글 ID |
-| `post_daily` | 날짜별 게시글 조회수, 좋아요, 댓글, 공유 | 게시글 + 날짜 |
+| `post_daily` | 날짜별 게시글 조회수, 좋아요, 댓글, 공유. 인스타그램은 저장, 도달, 평균 시청 시간(밀리초)도 | 게시글 + 날짜 |
 | `account_hourly` | 수집 시각별 팔로워 수와 누적 조회수. 30일 뒤 지움 | 플랫폼 + 수집 시각 |
-| `post_hourly` | 수집 시각별 게시글 수치. 올린 지 7일 안의 글만, 30일 뒤 지움 | 게시글 + 수집 시각 |
+| `post_hourly` | 수집 시각별 게시글 수치(`post_daily`와 같은 칸). 올린 지 7일 안의 글만, 30일 뒤 지움 | 게시글 + 수집 시각 |
+| `post_first_day` (보기) | 게시 후 24시간에 가장 가까운 시간 기록의 조회수(앞뒤 1시간 안). 계산하지 않은 원래 값과 받은 시각 | 게시글 |
 | `collection_runs` | 수집 실행 기록 (시각, 플랫폼, 종류: 매일·매시간·지금 수집, 결과, 오류) | 실행마다 한 줄 |
 | `token_status` | 자동 갱신하는 토큰(인스타그램, 쓰레드)의 만료 시각과 허용된 권한 (토큰 값은 없음) | 플랫폼 |
 

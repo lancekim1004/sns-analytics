@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=956f6cdab4';
 import {
-  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, summarize, trendSeries,
-} from './metrics.js';
-import { mountLineChart } from './chart.js';
+  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
+} from './metrics.js?v=956f6cdab4';
+import { mountLineChart } from './chart.js?v=956f6cdab4';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -23,9 +23,10 @@ const HOURLY_KEEP_DAYS = 30;
 const DAY_MS = 86_400_000;
 
 // platform: null이면 전체, 아니면 그 플랫폼만 (홈, 게시글, 추이가 같이 씀). detail: 열어 본 게시글 id.
+// sort: 게시글 순위 기준 'views'(지금 조회수) | 'firstDay'(게시 후 24시간 조회수).
 // hourly: 게시글 id → 상세 화면에서 불러온 시간 기록. notice: "지금 수집" 결과 안내.
 const state = {
-  tab: 'home', windowDays: 7, platform: null, trendUnit: 'day', detail: null, data: null, loadedAt: 0,
+  tab: 'home', windowDays: 7, sort: 'views', platform: null, trendUnit: 'day', detail: null, data: null, loadedAt: 0,
   hourly: new Map(), collecting: false, notice: [],
 };
 // 화면을 그린 뒤 폭을 재서 넣을 그래프들.
@@ -74,11 +75,13 @@ async function load() {
   const since = addDays(koreaToday(), -98);
   const postsSince = new Date(Date.now() - (TRACK_DAYS + 16) * 86_400_000).toISOString();
   const hourlySince = new Date(Date.now() - 2 * DAY_MS).toISOString();
-  const [accounts, posts, runs, tokens, accountHourly] = await Promise.all([
+  const [accounts, posts, runs, tokens, accountHourly, firstDay] = await Promise.all([
     db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, collected_at').gte('snapshot_date', since),
     // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다. 시간 기록은 게시글마다 가장 최근 것 하나만.
     db.from('posts')
-      .select('id, platform, title, url, format, published_at, post_daily(snapshot_date, views, likes, comments, shares, collected_at), post_hourly(captured_at, views, likes, comments, shares)')
+      .select(`id, platform, title, url, format, published_at,
+        post_daily(snapshot_date, views, likes, comments, shares, saves, reach, avg_watch_ms, collected_at),
+        post_hourly(captured_at, views, likes, comments, shares, saves, reach, avg_watch_ms)`)
       .gte('published_at', postsSince)
       .order('captured_at', { referencedTable: 'post_hourly', ascending: false })
       .limit(1, { referencedTable: 'post_hourly' }),
@@ -86,11 +89,12 @@ async function load() {
     db.from('token_status').select('platform, expires_at'),
     db.from('account_hourly').select('platform, captured_at, followers').gte('captured_at', hourlySince)
       .order('captured_at', { ascending: false }).limit(100),
+    db.from('post_first_day').select('post_id, captured_at, views'),
   ]);
-  const failed = [accounts, posts, runs, tokens, accountHourly].find((r) => r.error);
+  const failed = [accounts, posts, runs, tokens, accountHourly, firstDay].find((r) => r.error);
   if (failed) throw new Error(failed.error.message);
   state.data = {
-    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data, accountHourlyRows: accountHourly.data }),
+    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data, accountHourlyRows: accountHourly.data, firstDayRows: firstDay.data }),
     runs: runs.data,
     tokens: tokens.data,
   };
@@ -195,21 +199,22 @@ function filterHtml(ds) {
 }
 
 // ---------- 홈 ----------
-// 조회수 카드: 7일 합계 → 계산되는 최근 n일 → 누적 순으로, 무엇을 보여 주는지 이름에 적는다.
-function viewsTileHtml(fig, prefix) {
+// 조회수 카드: 7일 치 하루 조회수가 모이면 최근 7일 합계, 그 전에는 플랫폼과 상관없이 누적 조회수.
+// 계산되는 최근 n일 조회수가 있으면 누적 아래에 작게 적는다.
+function viewsTileHtml(fig, cumulative, prefix) {
   let label;
+  let value;
   let foot;
-  if (fig.kind === 'cumulative') {
-    label = '누적 조회수';
-    foot = `<div class="delta">최근 ${TRACK_DAYS}일 올린 글 합계</div>`;
-  } else if (fig.days < 7) {
-    label = `최근 ${fig.days}일 조회수`;
-    foot = `<div class="delta">7일 합계는 ${waitText(7 - fig.days)}</div>`;
-  } else {
+  if (fig.kind === 'window' && fig.days === 7) {
     label = '최근 7일 조회수';
+    value = fig.value;
     foot = fig.change != null ? `<div>지난주보다 ${deltaHtml(fig.change, fig.prev)}</div>` : '<div class="delta">지난주 비교 전</div>';
+  } else {
+    label = '누적 조회수';
+    value = cumulative;
+    foot = `<div class="delta">최근 ${TRACK_DAYS}일 올린 글 합계</div>${fig.kind === 'window' ? `<div class="delta">최근 ${fig.days}일 ${fmt(fig.value)}</div>` : ''}`;
   }
-  return `<div class="tile"><div class="label">${prefix}${label}</div><div class="value">${fmt(fig.value)}</div>${foot}</div>`;
+  return `<div class="tile"><div class="label">${prefix}${label}</div><div class="value">${fmt(value)}</div>${foot}</div>`;
 }
 
 // 플랫폼별 표의 큰 숫자는 세 플랫폼 모두 게시글 누적 합계. 계산되는 최근 n일 조회수가 있으면 아래에 작게
@@ -286,7 +291,7 @@ function renderHome() {
   const followersLabel = selected ? `${prefix}${FOLLOWER_WORD[selected]}` : '팔로워 합계';
   const tiles = v
     ? `<div class="tiles${selected ? ` picked ${selected}` : ''}">
-        ${viewsTileHtml(v.views, prefix)}
+        ${viewsTileHtml(v.views, v.cumulativeViews, prefix)}
         <div class="tile"><div class="label">${followersLabel}</div><div class="value">${fmt(v.followers)}</div>
           ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : `<div class="delta">지난주 비교는 ${waitText(followerWaitDays(s))}</div>`}</div>
       </div>`
@@ -318,7 +323,20 @@ function statsHtml(p) {
     <span>좋아요 <b>${fmt(p.likes)}</b></span>
     <span>댓글 <b>${fmt(p.comments)}</b></span>
     ${NO_SHARES.has(p.platform) ? '' : `<span>공유 <b>${fmt(p.shares)}</b></span>`}
+    ${p.saves == null ? '' : `<span>저장 <b>${fmt(p.saves)}</b></span>`}
   </div>`;
+}
+
+// 게시 후 24시간 무렵 받은 조회수. 계산하지 않은 원래 값이라 받은 시각을 함께 적는다.
+function firstDayHtml(p) {
+  if (p.firstDay) {
+    return `<div class="first-day">게시 후 24시간 <b class="num">${fmt(p.firstDay.views)}</b> <small class="muted">${esc(whenKorean(p.firstDay.at))} 기록</small></div>`;
+  }
+  const hours = Math.floor((Date.now() - Date.parse(p.publishedAt)) / 3_600_000);
+  const text = hours < 25
+    ? `게시 후 ${hours}시간째 · 24시간 기록은 ${hours < 24 ? `${24 - hours}시간 뒤` : '곧'}`
+    : '24시간 기록 없음';
+  return `<div class="first-day muted">${text}</div>`;
 }
 
 function multipleBadge(m) {
@@ -329,9 +347,13 @@ function multipleBadge(m) {
 function renderPosts() {
   const { ds } = state.data;
   const selected = selectedPlatform(ds);
-  const ranked = rankPosts(ds, state.windowDays).filter((p) => !selected || p.platform === selected);
+  const byViews = rankPosts(ds, state.windowDays).filter((p) => !selected || p.platform === selected);
+  const firstDayMode = state.sort === 'firstDay';
+  const ranked = firstDayMode ? sortByFirstDay(byViews) : byViews;
   const scope = selected ? `${PLATFORM_NAME[selected]} ` : '';
   const seg = [7, 30, 90].map((d) => `<button type="button" data-window="${d}" aria-pressed="${d === state.windowDays}">${d}일</button>`).join('');
+  const sortSeg = [['views', '조회수 순'], ['firstDay', '24시간 조회수 순']]
+    .map(([id, label]) => `<button type="button" data-sort="${id}" aria-pressed="${id === state.sort}">${label}</button>`).join('');
   const items = ranked.map((p, i) => `
     <button type="button" class="card post" data-post="${p.id}">
       <div class="rank num">${i + 1}</div>
@@ -339,15 +361,19 @@ function renderPosts() {
         <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(FORMAT_LABEL[p.format] ?? p.format)} · ${esc(ageKorean(p.publishedAt))}${multipleBadge(p.multiple)}</div>
         <div class="title">${esc(p.title || '(제목 없음)')}</div>
         ${statsHtml(p)}
+        ${firstDayMode ? firstDayHtml(p) : ''}
       </div>
     </button>`).join('');
-  const noMultiple = ranked.length && ranked.every((p) => !p.multiple)
-    ? `<p class="note hint">"평소의 몇 배" 표시는 같은 플랫폼 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p>` : '';
+  const hint = firstDayMode
+    ? '<p class="note hint">게시하고 24시간 무렵에 받은 조회수 그대로예요. 시간별 기록이 30일 뒤 지워져서 최근 30일 글만 있어요.</p>'
+    : ranked.length && ranked.every((p) => !p.multiple)
+      ? `<p class="note hint">"평소의 몇 배" 표시는 같은 플랫폼 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p>` : '';
   app.innerHTML = `
-    <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} 조회수 순 · 누르면 자세히</div></div></header>
+    <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} ${firstDayMode ? '게시 후 24시간 조회수 순' : '조회수 순'} · 누르면 자세히</div></div></header>
     ${filterHtml(ds)}
     <div class="segmented" role="group" aria-label="기간">${seg}</div>
-    ${noMultiple}
+    <div class="segmented" role="group" aria-label="정렬">${sortSeg}</div>
+    ${hint}
     ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}`;
 }
 
@@ -380,7 +406,9 @@ async function loadHourly(postId) {
 function hourlyCardHtml(post) {
   const age = Date.now() - Date.parse(post.published_at);
   if (age > HOURLY_KEEP_DAYS * DAY_MS) return '';
-  const head = `<h2 class="section-title">시간별 상승 <small class="muted">게시 후 ${HOURLY_DAYS}일 동안 1시간마다</small></h2>`;
+  const firstDay = post.firstDay
+    ? `<p class="note">게시 후 24시간 조회수 <b class="num">${fmt(post.firstDay.views)}</b> (${esc(whenKorean(post.firstDay.at))} 기록)</p>` : '';
+  const head = `<h2 class="section-title">시간별 상승 <small class="muted">게시 후 ${HOURLY_DAYS}일 동안 1시간마다</small></h2>${firstDay}`;
   const cached = state.hourly.get(post.id);
   if (!cached) loadHourly(post.id);
   if (!cached || cached.loading) return `<div class="card">${head}<p class="note">불러오는 중…</p></div>`;
@@ -463,6 +491,9 @@ function renderDetail(id) {
         ${stat('좋아요', info.likes)}
         ${stat('댓글', info.comments)}
         ${NO_SHARES.has(post.platform) ? '' : stat('공유', info.shares)}
+        ${info.saves == null ? '' : stat('저장', info.saves)}
+        ${info.reach == null ? '' : stat('도달', info.reach)}
+        ${info.avgWatchMs == null ? '' : `<div class="stat"><small class="muted">평균 시청</small><b>${(info.avgWatchMs / 1000).toFixed(1)}초</b></div>`}
       </div>
       <a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>
     </div>
@@ -581,7 +612,7 @@ tabs.addEventListener('click', (e) => {
 });
 
 app.addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action], [data-window], [data-platform], [data-unit], [data-post]');
+  const el = e.target.closest('[data-action], [data-window], [data-sort], [data-platform], [data-unit], [data-post]');
   if (!el || el.disabled) return;
   if (el.dataset.platform !== undefined) {
     // 같은 플랫폼을 다시 누르거나 "전체"를 누르면 합계로
@@ -590,6 +621,9 @@ app.addEventListener('click', async (e) => {
     render();
   } else if (el.dataset.window) {
     state.windowDays = Number(el.dataset.window);
+    render();
+  } else if (el.dataset.sort) {
+    state.sort = el.dataset.sort;
     render();
   } else if (el.dataset.unit) {
     state.trendUnit = el.dataset.unit;

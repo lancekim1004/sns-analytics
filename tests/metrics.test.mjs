@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, hourlyCurve, postMultiple, rankPosts, summarize, trendSeries } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, hourlyCurve, postMultiple, rankPosts, sortByFirstDay, summarize, trendSeries } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -223,4 +223,33 @@ test('시간별 곡선은 게시 후 몇 시간째로 묶고 같은 시간에는
     { hour: 0, at: '2026-12-20T01:20:00Z', views: 9 },
     { hour: 2, at: '2026-12-20T03:00:00Z', views: 30 },
   ]);
+});
+
+test('게시 후 24시간 순: 받은 값 그대로 정렬하고, 기록이 없는 글은 뒤에 최신순', () => {
+  const post = (id, publishedAt) => ({ id, platform: 'instagram', title: String(id), url: 'u', format: 'reel', published_at: publishedAt, post_daily: [] });
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [post(1, '2026-12-15T00:00:00Z'), post(2, '2026-12-16T00:00:00Z'), post(3, '2026-12-19T12:00:00Z'), post(4, '2026-12-18T00:00:00Z')],
+    firstDayRows: [
+      { post_id: 1, captured_at: '2026-12-16T00:05:00Z', views: 50 },
+      { post_id: 2, captured_at: '2026-12-17T00:10:00Z', views: 300 },
+    ],
+  });
+  const ranked = sortByFirstDay(rankPosts(ds, 30, NOW));
+  assert.deepEqual(ranked.map((p) => p.id), [2, 1, 3, 4]);
+  assert.deepEqual(ranked[0].firstDay, { views: 300, at: '2026-12-17T00:10:00Z' }, '기록한 시각을 함께 넘긴다');
+  assert.equal(ranked[2].firstDay, null);
+});
+
+test('인스타그램 저장·도달·평균 시청 시간은 가장 최근 기록의 값', () => {
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [{
+      id: 1, platform: 'instagram', title: 'r', url: 'u', format: 'reel', published_at: '2026-12-19T00:00:00Z',
+      post_daily: [{ snapshot_date: '2026-12-19', views: 10, likes: 1, comments: 0, shares: 0, saves: 1, reach: 9, avg_watch_ms: 3000, collected_at: '2026-12-18T21:05:00Z' }],
+      post_hourly: [{ captured_at: '2026-12-19T23:05:00Z', views: 40, likes: 2, comments: 0, shares: 1, saves: 3, reach: 35, avg_watch_ms: 4200 }],
+    }],
+  });
+  const [p] = rankPosts(ds, 7, NOW);
+  assert.deepEqual([p.views, p.saves, p.reach, p.avgWatchMs], [40, 3, 35, 4200]);
 });

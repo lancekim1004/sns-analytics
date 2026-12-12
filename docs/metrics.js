@@ -39,12 +39,15 @@ function latestSnapshot(post, onOrBefore = '9999-12-31') {
 
 // 조회 결과를 날짜로 찾기 쉬운 모양으로 바꾼다.
 // post_hourly 는 게시글마다 가장 최근 시간 기록 하나만, accountHourlyRows 는 최근 것부터 받는다.
-export function buildDataset({ accountRows, postRows, accountHourlyRows = [] }) {
+// firstDayRows 는 게시 후 24시간 무렵에 받은 조회수(post_first_day 보기, 최근 30일 글만).
+export function buildDataset({ accountRows, postRows, accountHourlyRows = [], firstDayRows = [] }) {
   const accounts = new Map(accountRows.map((r) => [`${r.platform}|${r.snapshot_date}`, r]));
+  const firstDay = new Map(firstDayRows.map((r) => [r.post_id, { views: r.views, at: r.captured_at }]));
   const posts = postRows.map((p) => ({
     ...p,
     daily: new Map((p.post_daily ?? []).map((d) => [d.snapshot_date, d])),
     latestHourly: p.post_hourly?.[0] ?? null,
+    firstDay: firstDay.get(p.id) ?? null,
   }));
   const dates = [...new Set(accountRows.map((r) => r.snapshot_date))].sort();
   const latestAccountHourly = new Map();
@@ -57,14 +60,24 @@ export function buildDataset({ accountRows, postRows, accountHourlyRows = [] }) 
 
 // 지금 보여 줄 게시글 수치: 마지막 하루 기록과 마지막 시간 기록 중 더 최근 것.
 // 올린 지 7일 안의 글은 매시간 새로 받으니 보통 시간 기록이 더 최근이다.
+// 저장·도달·평균 시청 시간은 인스타그램만 있고, 다른 플랫폼은 null.
 export function currentPostValues(post) {
   const daily = latestSnapshot(post);
   const hourly = post.latestHourly;
+  const values = (row, at) => ({
+    views: row?.views ?? null,
+    likes: row?.likes ?? null,
+    comments: row?.comments ?? null,
+    shares: row?.shares ?? null,
+    saves: row?.saves ?? null,
+    reach: row?.reach ?? null,
+    avgWatchMs: row?.avg_watch_ms ?? null,
+    at,
+  });
   if (hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(daily.collected_at ?? `${daily.date}T00:00:00+09:00`))) {
-    return { views: hourly.views, likes: hourly.likes, comments: hourly.comments, shares: hourly.shares, at: hourly.captured_at };
+    return values(hourly, hourly.captured_at);
   }
-  if (!daily) return { views: null, likes: null, comments: null, shares: null, at: null };
-  return { views: daily.views, likes: daily.likes, comments: daily.comments, shares: daily.shares, at: daily.collected_at ?? null };
+  return values(daily, daily?.collected_at ?? null);
 }
 
 // 지금 팔로워 수: 그날 하루 기록과 마지막 시간 기록 중 더 최근 것.
@@ -179,6 +192,7 @@ export function summarize(ds, now = Date.now()) {
       followers: sumAll(rows.map((r) => r.followers)),
       followersChange: sumAll(rows.map((r) => r.followersChange)),
       views: viewsFigure(ds, active.map((p) => p.id), endDate),
+      cumulativeViews: cumulativeViews(ds, active.map((p) => p.id)),
     },
     rows,
   };
@@ -232,13 +246,23 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
         likes: now.likes,
         comments: now.comments,
         shares: now.shares,
+        saves: now.saves,
+        reach: now.reach,
+        avgWatchMs: now.avgWatchMs,
         updatedAt: now.at,
+        firstDay: p.firstDay,
         // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
         viewsChange: change(latest?.views ?? null, prev?.views ?? null),
         multiple: postMultiple(ds, p),
       };
     })
     .sort((a, b) => (b.views ?? -1) - (a.views ?? -1) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+}
+
+// 게시 후 24시간 조회수 순. 그 기록이 없는 글(아직 24시간 전이거나 30일 지나 지워진 글)은 뒤에 최신순으로.
+export function sortByFirstDay(ranked) {
+  return [...ranked].sort((a, b) =>
+    (b.firstDay?.views ?? -1) - (a.firstDay?.views ?? -1) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
 }
 
 function mean(values) {
