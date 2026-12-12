@@ -38,14 +38,41 @@ function latestSnapshot(post, onOrBefore = '9999-12-31') {
 }
 
 // 조회 결과를 날짜로 찾기 쉬운 모양으로 바꾼다.
-export function buildDataset({ accountRows, postRows }) {
+// post_hourly 는 게시글마다 가장 최근 시간 기록 하나만, accountHourlyRows 는 최근 것부터 받는다.
+export function buildDataset({ accountRows, postRows, accountHourlyRows = [] }) {
   const accounts = new Map(accountRows.map((r) => [`${r.platform}|${r.snapshot_date}`, r]));
   const posts = postRows.map((p) => ({
     ...p,
     daily: new Map((p.post_daily ?? []).map((d) => [d.snapshot_date, d])),
+    latestHourly: p.post_hourly?.[0] ?? null,
   }));
   const dates = [...new Set(accountRows.map((r) => r.snapshot_date))].sort();
-  return { accounts, posts, dates };
+  const latestAccountHourly = new Map();
+  for (const r of accountHourlyRows) {
+    const seen = latestAccountHourly.get(r.platform);
+    if (!seen || r.captured_at > seen.captured_at) latestAccountHourly.set(r.platform, r);
+  }
+  return { accounts, posts, dates, latestAccountHourly };
+}
+
+// 지금 보여 줄 게시글 수치: 마지막 하루 기록과 마지막 시간 기록 중 더 최근 것.
+// 올린 지 7일 안의 글은 매시간 새로 받으니 보통 시간 기록이 더 최근이다.
+export function currentPostValues(post) {
+  const daily = latestSnapshot(post);
+  const hourly = post.latestHourly;
+  if (hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(daily.collected_at ?? `${daily.date}T00:00:00+09:00`))) {
+    return { views: hourly.views, likes: hourly.likes, comments: hourly.comments, shares: hourly.shares, at: hourly.captured_at };
+  }
+  if (!daily) return { views: null, likes: null, comments: null, shares: null, at: null };
+  return { views: daily.views, likes: daily.likes, comments: daily.comments, shares: daily.shares, at: daily.collected_at ?? null };
+}
+
+// 지금 팔로워 수: 그날 하루 기록과 마지막 시간 기록 중 더 최근 것.
+function currentFollowers(ds, platform, date) {
+  const daily = ds.accounts.get(`${platform}|${date}`);
+  const hourly = ds.latestAccountHourly?.get(platform);
+  if (hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(daily.collected_at))) return hourly.followers;
+  return daily?.followers ?? null;
 }
 
 // 그날 아침 수집 시점까지 24시간 동안의 조회수.
@@ -94,7 +121,7 @@ export function viewsFigure(ds, platformIds, endDate) {
     if (v == null) break;
     value += v;
   }
-  if (days === 0) return { kind: 'cumulative', days: 0, value: cumulativeViews(ds, platformIds, endDate), change: null, prev: null };
+  if (days === 0) return { kind: 'cumulative', days: 0, value: cumulativeViews(ds, platformIds), change: null, prev: null };
   if (days < 7) return { kind: 'window', days, value, change: null, prev: null };
   let prev = 0;
   for (let i = 7; i < 14; i++) {
@@ -105,11 +132,11 @@ export function viewsFigure(ds, platformIds, endDate) {
   return { kind: 'window', days: 7, value, change: change(value, prev), prev };
 }
 
-// 추적 중인 게시글(최근 90일)의 최신 조회수 합. 조회수를 아는 글이 없으면 null.
-export function cumulativeViews(ds, platformIds, endDate) {
+// 추적 중인 게시글(최근 90일)의 지금 조회수 합. 조회수를 아는 글이 없으면 null.
+export function cumulativeViews(ds, platformIds) {
   const values = ds.posts
     .filter((p) => platformIds.includes(p.platform))
-    .map((p) => latestSnapshot(p, endDate)?.views)
+    .map((p) => currentPostValues(p).views)
     .filter((v) => v != null);
   return values.length ? values.reduce((a, b) => a + b, 0) : null;
 }
@@ -133,7 +160,8 @@ export function summarize(ds, now = Date.now()) {
   const active = PLATFORMS.filter((p) => ds.dates.some((d) => ds.accounts.has(`${p.id}|${d}`)));
 
   const rows = active.map((p) => {
-    const followers = followersOn(ds, p.id, endDate);
+    // endDate 는 가장 최근 수집일이라, 그 뒤에 받은 시간 기록이 있으면 그것이 지금 값이다.
+    const followers = currentFollowers(ds, p.id, endDate);
     return {
       platform: p.id,
       name: p.name,
@@ -191,6 +219,7 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
       const latestDate = [...p.daily.keys()].sort().at(-1);
       const latest = latestDate ? p.daily.get(latestDate) : null;
       const prev = latestDate ? p.daily.get(addDays(latestDate, -1)) : null;
+      const now = currentPostValues(p);
       return {
         id: p.id,
         platform: p.platform,
@@ -198,10 +227,12 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
         url: p.url,
         format: p.format,
         publishedAt: p.published_at,
-        views: latest?.views ?? null,
-        likes: latest?.likes ?? null,
-        comments: latest?.comments ?? null,
-        shares: latest?.shares ?? null,
+        views: now.views,
+        likes: now.likes,
+        comments: now.comments,
+        shares: now.shares,
+        updatedAt: now.at,
+        // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
         viewsChange: change(latest?.views ?? null, prev?.views ?? null),
         multiple: postMultiple(ds, p),
       };
@@ -274,4 +305,19 @@ export function trendSeries(ds, platformId, endDate, unit) {
       partial: days.length < 7,
     };
   });
+}
+
+// 게시 후 시간별 누적 조회수. 수집 시각을 "게시 후 몇 시간째"로 묶고, 같은 시간에 여러 번 받았으면 마지막 값을 쓴다.
+// rows: 이 게시글의 post_hourly 줄 [{ captured_at, views }].
+export function hourlyCurve(post, rows) {
+  const start = Date.parse(post.published_at);
+  const byHour = new Map();
+  for (const r of rows) {
+    if (r.views == null) continue;
+    const hour = Math.floor((Date.parse(r.captured_at) - start) / 3_600_000);
+    if (hour < 0) continue;
+    const seen = byHour.get(hour);
+    if (!seen || r.captured_at > seen.at) byHour.set(hour, { hour, at: r.captured_at, views: r.views });
+  }
+  return [...byHour.values()].sort((a, b) => a.hour - b.hour);
 }

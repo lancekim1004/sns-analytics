@@ -1,7 +1,7 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js';
 import {
-  addDays, buildDataset, collectionHealth, growthCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, summarize, trendSeries,
+  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, summarize, trendSeries,
 } from './metrics.js';
 import { mountLineChart } from './chart.js';
 
@@ -17,9 +17,17 @@ const NO_SHARES = new Set(['youtube']);
 const REFRESH_AFTER_MS = 5 * 60_000;
 const TOKEN_WARN_DAYS = 7;
 const TRACK_DAYS = 90;
+// 시간 기록은 올린 지 7일 안의 글에만 쌓이고 30일 뒤 지워진다.
+const HOURLY_DAYS = 7;
+const HOURLY_KEEP_DAYS = 30;
+const DAY_MS = 86_400_000;
 
 // platform: null이면 전체, 아니면 그 플랫폼만 (홈, 게시글, 추이가 같이 씀). detail: 열어 본 게시글 id.
-const state = { tab: 'home', windowDays: 7, platform: null, trendUnit: 'day', detail: null, data: null, loadedAt: 0 };
+// hourly: 게시글 id → 상세 화면에서 불러온 시간 기록. notice: "지금 수집" 결과 안내.
+const state = {
+  tab: 'home', windowDays: 7, platform: null, trendUnit: 'day', detail: null, data: null, loadedAt: 0,
+  hourly: new Map(), collecting: false, notice: [],
+};
 // 화면을 그린 뒤 폭을 재서 넣을 그래프들.
 let pendingCharts = [];
 
@@ -60,33 +68,102 @@ async function load() {
   // 주별 추이 12주 + 지난주 비교 여유
   const since = addDays(koreaToday(), -98);
   const postsSince = new Date(Date.now() - (TRACK_DAYS + 16) * 86_400_000).toISOString();
-  const [accounts, posts, runs, tokens] = await Promise.all([
+  const hourlySince = new Date(Date.now() - 2 * DAY_MS).toISOString();
+  const [accounts, posts, runs, tokens, accountHourly] = await Promise.all([
     db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, collected_at').gte('snapshot_date', since),
-    // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다.
+    // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다. 시간 기록은 게시글마다 가장 최근 것 하나만.
     db.from('posts')
-      .select('id, platform, title, url, format, published_at, post_daily(snapshot_date, views, likes, comments, shares)')
-      .gte('published_at', postsSince),
+      .select('id, platform, title, url, format, published_at, post_daily(snapshot_date, views, likes, comments, shares, collected_at), post_hourly(captured_at, views, likes, comments, shares)')
+      .gte('published_at', postsSince)
+      .order('captured_at', { referencedTable: 'post_hourly', ascending: false })
+      .limit(1, { referencedTable: 'post_hourly' }),
     db.from('collection_runs').select('platform, status, started_at, finished_at, error').order('started_at', { ascending: false }).limit(60),
     db.from('token_status').select('platform, expires_at'),
+    db.from('account_hourly').select('platform, captured_at, followers').gte('captured_at', hourlySince)
+      .order('captured_at', { ascending: false }).limit(100),
   ]);
-  const failed = [accounts, posts, runs, tokens].find((r) => r.error);
+  const failed = [accounts, posts, runs, tokens, accountHourly].find((r) => r.error);
   if (failed) throw new Error(failed.error.message);
   state.data = {
-    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data }),
+    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data, accountHourlyRows: accountHourly.data }),
     runs: runs.data,
     tokens: tokens.data,
   };
   state.loadedAt = Date.now();
 }
 
-async function refresh() {
+async function refresh(notice = []) {
   app.innerHTML = '<p class="center muted">불러오는 중…</p>';
+  state.notice = notice;
+  state.hourly.clear();
   try {
     await load();
     render();
   } catch (e) {
     app.innerHTML = `<div class="warn">불러오지 못했습니다: ${esc(e.message)}</div>`;
   }
+}
+
+// ---------- 지금 수집 ----------
+// 연결된 플랫폼마다 수집기를 부른다. 서버가 로그인한 소유자인지 확인하고,
+// 같은 플랫폼을 10분 안에 다시 수집하려 하면 기다릴 시간을 돌려준다.
+async function collectOne(platform, accessToken) {
+  try {
+    const res = await fetch(`${SUPABASE_URL}/functions/v1/collect`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${accessToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (res.status === 429) return { platform, result: 'wait', seconds: body.retryAfter ?? 600 };
+    if (!res.ok) return { platform, result: 'failed', error: body.error ?? `HTTP ${res.status}` };
+    return { platform, result: body.status === 'partial' ? 'partial' : 'ok' };
+  } catch (e) {
+    return { platform, result: 'failed', error: e.message };
+  }
+}
+
+// 받침이 있으면 '은', 없으면 '는'.
+function topic(word) {
+  const code = word.charCodeAt(word.length - 1) - 0xac00;
+  return `${word}${code >= 0 && code < 11172 && code % 28 ? '은' : '는'}`;
+}
+
+function collectNotice(results) {
+  const names = (rs) => rs.map((r) => PLATFORM_NAME[r.platform]).join('·');
+  const done = results.filter((r) => r.result === 'ok' || r.result === 'partial');
+  const waiting = results.filter((r) => r.result === 'wait');
+  const lines = [];
+  if (done.length) lines.push(`${names(done)} 방금 수집했어요.`);
+  if (waiting.length) {
+    const minutes = Math.max(...waiting.map((r) => Math.ceil(r.seconds / 60)));
+    lines.push(`${topic(names(waiting))} 10분 안에 이미 수집해서 ${minutes}분 뒤에 다시 할 수 있어요.`);
+  }
+  for (const r of results.filter((x) => x.result === 'failed')) lines.push(`${PLATFORM_NAME[r.platform]} 수집 실패: ${r.error}`);
+  return lines;
+}
+
+async function collectNow() {
+  if (state.collecting || !state.data) return;
+  const platforms = collectionHealth(state.data.runs).filter((h) => h.state !== 'none').map((h) => h.platform);
+  if (!platforms.length) {
+    state.notice = ['연결된 플랫폼이 없어요.'];
+    render();
+    return;
+  }
+  state.collecting = true;
+  render();
+  const { data } = await db.auth.getSession();
+  const token = data.session?.access_token;
+  const results = token
+    ? await Promise.all(platforms.map((p) => collectOne(p, token)))
+    : [{ platform: platforms[0], result: 'failed', error: '로그인이 풀렸어요. 다시 로그인해 주세요.' }];
+  state.collecting = false;
+  await refresh(collectNotice(results));
+}
+
+function noticeHtml() {
+  return state.notice.length ? `<div class="notice" role="status">${state.notice.map((l) => `<p>${esc(l)}</p>`).join('')}</div>` : '';
 }
 
 // ---------- 플랫폼 필터 (선택은 위쪽 버튼 줄에서만) ----------
@@ -181,8 +258,8 @@ function renderHome() {
   const header = `
     <header class="top">
       <div><h1>오늘의 요약</h1><div class="sub">${empty ? '기록 없음' : `${esc(shortDate(s.endDate))} 수집 기준`}</div></div>
-      <button class="icon-btn" data-action="refresh" aria-label="새로고침">↻</button>
-    </header>`;
+      <button class="icon-btn" data-action="collect"${state.collecting ? ' disabled' : ''}>${state.collecting ? '수집 중…' : '지금 수집'}</button>
+    </header>${noticeHtml()}`;
   const foot = `<footer class="foot"><span>${esc(lastCollectedText(health))}</span>
     <button type="button" class="text-btn" data-action="logout">로그아웃</button></footer>`;
   if (empty) {
@@ -277,6 +354,55 @@ function multipleCardHtml(post, m) {
     <p class="big-figure">평소의 <b>${times(m.value)}</b></p><p class="note">${basis}</p></div>`;
 }
 
+function hourLabel(h) {
+  return h < 24 ? `${h}시간` : `${Math.floor(h / 24)}일 ${h % 24}시간`;
+}
+
+async function loadHourly(postId) {
+  state.hourly.set(postId, { loading: true });
+  const { data, error } = await db.from('post_hourly').select('captured_at, views')
+    .eq('post_id', postId).order('captured_at').limit(1000);
+  state.hourly.set(postId, error ? { error: error.message } : { rows: data });
+  if (state.detail === postId) render();
+}
+
+// 게시 후 처음 7일의 시간별 누적 조회수. 시간 기록이 지워진(30일 지난) 글에는 보여 주지 않는다.
+function hourlyCardHtml(post) {
+  const age = Date.now() - Date.parse(post.published_at);
+  if (age > HOURLY_KEEP_DAYS * DAY_MS) return '';
+  const head = `<h2 class="section-title">시간별 상승 <small class="muted">게시 후 ${HOURLY_DAYS}일 동안 1시간마다</small></h2>`;
+  const cached = state.hourly.get(post.id);
+  if (!cached) loadHourly(post.id);
+  if (!cached || cached.loading) return `<div class="card">${head}<p class="note">불러오는 중…</p></div>`;
+  if (cached.error) return `<div class="card">${head}<p class="note">불러오지 못했어요: ${esc(cached.error)}</p></div>`;
+
+  const curve = hourlyCurve(post, cached.rows);
+  if (curve.length < 2) {
+    const note = curve.length === 0 && age > HOURLY_DAYS * DAY_MS
+      ? '이 글은 1시간 수집을 시작하기 전에 7일이 지나서 시간별 기록이 없어요.'
+      : `시간별 곡선은 다음 수집부터 보여요. 1시간마다 기록이 하나씩 쌓여요.${curve.length ? ` 지금은 게시 후 ${hourLabel(curve[0].hour)}째 기록 하나뿐이에요.` : ''}`;
+    return `<div class="card">${head}<p class="note">${esc(note)}</p></div>`;
+  }
+  const byHour = new Map(curve.map((p) => [String(p.hour), p]));
+  const first = curve[0].hour;
+  const keys = Array.from({ length: curve.at(-1).hour - first + 1 }, (_, i) => String(first + i));
+  pendingCharts.push({
+    slot: 'hourly',
+    spec: {
+      title: '게시 후 시간별 누적 조회수',
+      keys,
+      series: [{ name: '조회수', cls: post.platform, values: keys.map((k) => byHour.get(k)?.views ?? null) }],
+      axisLabel: (k) => hourLabel(Number(k)),
+      readoutLabel: (k) => `게시 후 ${hourLabel(Number(k))}째${byHour.get(k) ? ` (${whenKorean(byHour.get(k).at)})` : ''}`,
+      fmt,
+      zeroBased: true,
+    },
+  });
+  const rows = [...curve].reverse().map((p) => `<tr><td>${esc(hourLabel(p.hour))}째 (${esc(whenKorean(p.at))})</td><td class="num">${fmt(p.views)}</td></tr>`).join('');
+  return `<div class="card">${head}<div class="chart" data-chart="hourly"></div>
+    <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>누적 조회수</th></tr></thead><tbody>${rows}</tbody></table></details></div>`;
+}
+
 function renderDetail(id) {
   const { ds } = state.data;
   const post = ds.posts.find((p) => p.id === id);
@@ -330,6 +456,7 @@ function renderDetail(id) {
       </div>
       <a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>
     </div>
+    ${hourlyCardHtml(post)}
     ${multipleCardHtml(post, info.multiple)}
     <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;
 }
@@ -466,8 +593,8 @@ app.addEventListener('click', async (e) => {
   } else if (el.dataset.action === 'back') {
     if (history.state?.detail != null) history.back();
     else closeDetail();
-  } else if (el.dataset.action === 'refresh') {
-    await refresh();
+  } else if (el.dataset.action === 'collect') {
+    await collectNow();
   } else if (el.dataset.action === 'logout') {
     await db.auth.signOut();
   }

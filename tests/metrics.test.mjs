@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, postMultiple, rankPosts, summarize, trendSeries } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, hourlyCurve, postMultiple, rankPosts, summarize, trendSeries } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -180,4 +180,46 @@ test('주별 추이는 월요일부터 묶고, 빠진 날이 있는 주의 조�
   assert.equal(days.length, 30);
   assert.equal(days.at(-1).views, 10);
   assert.equal(days.at(-1).followers, 114);
+});
+
+test('게시글 수치와 팔로워는 하루 기록보다 나중에 받은 시간 기록이 있으면 그 값을 쓴다', () => {
+  const accountRows = [{ platform: 'youtube', snapshot_date: '2026-12-20', followers: 100, total_views: null, views_day: null, collected_at: '2026-12-19T21:00:00Z' }];
+  const post = (id, hourlyAt) => ({
+    id, platform: 'youtube', title: 't', url: 'u', format: 'video', published_at: '2026-12-18T00:00:00Z',
+    post_daily: [{ snapshot_date: '2026-12-19', views: 50, likes: 1, comments: 0, shares: null, collected_at: '2026-12-18T21:00:00Z' },
+      { snapshot_date: '2026-12-20', views: 80, likes: 2, comments: 0, shares: null, collected_at: '2026-12-19T21:00:00Z' }],
+    post_hourly: [{ captured_at: hourlyAt, views: 120, likes: 3, comments: 1, shares: null }],
+  });
+  const fresh = buildDataset({
+    accountRows,
+    postRows: [post(1, '2026-12-20T00:00:00Z')],
+    accountHourlyRows: [{ platform: 'youtube', captured_at: '2026-12-20T00:00:00Z', followers: 104, total_views: null }],
+  });
+  const [p] = rankPosts(fresh, 7, NOW);
+  assert.deepEqual([p.views, p.likes, p.comments, p.updatedAt], [120, 3, 1, '2026-12-20T00:00:00Z']);
+  assert.equal(p.viewsChange, 30, '하루 증가량은 하루 기록끼리');
+  assert.equal(summarize(fresh, NOW).rows[0].followers, 104);
+
+  const stale = buildDataset({
+    accountRows,
+    postRows: [post(1, '2026-12-19T03:00:00Z')],
+    accountHourlyRows: [{ platform: 'youtube', captured_at: '2026-12-19T03:00:00Z', followers: 90, total_views: null }],
+  });
+  assert.equal(rankPosts(stale, 7, NOW)[0].views, 80, '오래된 시간 기록보다 아침 하루 기록이 최근');
+  assert.equal(summarize(stale, NOW).rows[0].followers, 100);
+});
+
+test('시간별 곡선은 게시 후 몇 시간째로 묶고 같은 시간에는 마지막 값을 쓴다', () => {
+  const post = { published_at: '2026-12-20T00:40:00Z' };
+  const rows = [
+    { captured_at: '2026-12-20T00:30:00Z', views: 0 },
+    { captured_at: '2026-12-20T01:00:00Z', views: 5 },
+    { captured_at: '2026-12-20T01:20:00Z', views: 9 },
+    { captured_at: '2026-12-20T02:00:00Z', views: null },
+    { captured_at: '2026-12-20T03:00:00Z', views: 30 },
+  ];
+  assert.deepEqual(hourlyCurve(post, rows), [
+    { hour: 0, at: '2026-12-20T01:20:00Z', views: 9 },
+    { hour: 2, at: '2026-12-20T03:00:00Z', views: 30 },
+  ]);
 });
