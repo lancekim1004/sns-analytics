@@ -36,3 +36,4 @@ Supabase 프로젝트 `sns-analytics` (ID `yjnauikzzpcarcvpxhmv`) 하나만 사�
 - 대시보드에는 쓰기 권한이 없습니다. 쓰기는 수집기만 합니다.
 - API 키와 토큰은 Supabase 비밀 저장 공간에만 둡니다. 이 저장소에는 넣지 않습니다.
 - 인스타그램은 Facebook 로그인 방식(페이스북 페이지 연결 필요)입니다. 그래프 API 탐색기에서 받은 토큰을 Supabase 비밀 값 `INSTAGRAM_TOKEN`에 한 번 넣으면, 수집기가 60일짜리로 바꿔 Vault에 두고 만료 전에 갱신합니다. 앱 ID·시크릿은 `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`입니다. 수집기는 매번 토큰 권한을 확인하고, 읽기 권한 네 개 외의 권한이 있으면 쓰지 않습니다. 폐기·재발급 방법은 `guides/setup-instagram.md`에 있습니다.
+- 쓰레드는 쓰레드 전용 메타 앱(앱 ID·시크릿 `THREADS_APP_ID`, `THREADS_APP_SECRET`)을 씁니다. 연결 주소 `…/functions/v1/collect/threads`를 열어 "허용"을 누르면 수집기가 코드를 60일짜리 토큰으로 바꿔 Vault에 두고, 만료 전에 갱신합니다. 권한은 `threads_basic`, `threads_manage_insights` 두 개만 허용합니다. 쓰레드의 계정 단위 조회수는 프로필 조회수라서 저장하지 않고, 하루 조회수는 게시글 조회수 증가분으로 계산합니다. 설정 순서는 `guides/setup-threads.md`에 있습니다.

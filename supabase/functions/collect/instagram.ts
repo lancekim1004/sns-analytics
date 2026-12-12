@@ -14,8 +14,9 @@
 //   토큰 정보: GET /debug_token (scopes, expires_at, data_access_expires_at)
 //   appsecret_proof = HMAC-SHA256(key=앱 시크릿, 토큰)          - graph-api/securing-requests
 //   게시글 인사이트 views, shares, 최대 48시간 지연              - instagram-media/insights
-import type { Collector, CollectorContext, PostFormat, PostSnapshot, StoredToken } from './types.ts';
+import type { Collector, CollectorContext, PostFormat, PostSnapshot } from './types.ts';
 import { TRACK_DAYS } from './types.ts';
+import { hmacHex, keepFresh, saveWithRetry, type TokenInfo as BaseTokenInfo } from './meta_token.ts';
 
 const GRAPH = 'https://graph.facebook.com/v27.0';
 const DAY_MS = 86_400_000;
@@ -23,9 +24,6 @@ const MAX_PAGES = 20;
 const INSIGHT_CONCURRENCY = 4;
 // 계정 조회수는 최대 48시간 늦게 확정된다. 지난 이틀 치를 매일 다시 받아 고친다.
 const CORRECTION_DAYS = 2;
-// 만료까지 이보다 적게 남았고, 마지막 갱신에서 이만큼 지났으면 갱신한다.
-const REFRESH_WHEN_LEFT_MS = 50 * DAY_MS;
-const REFRESH_MIN_AGE_MS = 25 * 3_600_000;
 
 export const REQUIRED_SCOPES = ['instagram_basic', 'instagram_manage_insights', 'pages_show_list', 'pages_read_engagement'];
 // public_profile 은 페이스북 로그인에 항상 붙는 기본 프로필(이름) 읽기 권한이다.
@@ -41,12 +39,6 @@ export class GraphError extends Error {
   constructor(readonly path: string, readonly status: number, readonly code: number | undefined, message: string) {
     super(`Instagram ${path} ${status}${code ? ` (code ${code})` : ''}: ${message}`);
   }
-}
-
-async function hmacHex(key: string, message: string): Promise<string> {
-  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(message)));
-  return [...sig].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 async function sha256Hex(text: string): Promise<string> {
@@ -74,9 +66,7 @@ interface App {
 }
 
 // ---------- 토큰 ----------
-interface TokenInfo {
-  scopes: string[];
-  expiresAt: string;
+interface TokenInfo extends BaseTokenInfo {
   // 사람이 로그인 때 허용한 대상. 비어 있으면 대상을 따로 고르지 않은 토큰이다.
   pageIds: string[];
   igIds: string[];
@@ -119,18 +109,6 @@ async function exchange(app: App, token: string): Promise<string> {
   return body.access_token;
 }
 
-async function saveWithRetry(ctx: CollectorContext, token: StoredToken) {
-  try {
-    await ctx.saveToken(token);
-  } catch {
-    try {
-      await ctx.saveToken(token);
-    } catch (e) {
-      throw new Error(`갱신한 토큰을 저장하지 못함 (다음 실행 때 다시 시도): ${e instanceof Error ? e.message : String(e)}`);
-    }
-  }
-}
-
 function seedOf(ctx: CollectorContext): string | null {
   try {
     return ctx.secret('INSTAGRAM_TOKEN');
@@ -163,29 +141,7 @@ async function usableToken(ctx: CollectorContext, app: App, warnings: string[]):
   }
 
   if (!stored) throw new Error(NOT_CONNECTED);
-  const info = await inspect(app, stored.accessToken);
-  const due = info.expiresAt !== 'infinity'
-    && Date.parse(info.expiresAt) - now.getTime() < REFRESH_WHEN_LEFT_MS
-    && now.getTime() - Date.parse(stored.refreshedAt) >= REFRESH_MIN_AGE_MS;
-  if (!due) {
-    if (info.expiresAt !== stored.expiresAt || info.scopes.join() !== stored.scopes.join()) {
-      await saveWithRetry(ctx, { ...stored, scopes: info.scopes, expiresAt: info.expiresAt });
-    }
-    return { token: stored.accessToken, info };
-  }
-  try {
-    const fresh = await exchange(app, stored.accessToken);
-    const freshInfo = await inspect(app, fresh);
-    await saveWithRetry(ctx, {
-      ...stored, accessToken: fresh, scopes: freshInfo.scopes, expiresAt: freshInfo.expiresAt, refreshedAt: now.toISOString(),
-    });
-    return { token: fresh, info: freshInfo };
-  } catch (e) {
-    if (e instanceof Error && e.message.startsWith('갱신한 토큰을 저장하지 못함')) throw e;
-    warnings.push(`토큰 자동 갱신 실패, 기존 토큰으로 수집함: ${e instanceof Error ? e.message : String(e)}`);
-    await saveWithRetry(ctx, { ...stored, scopes: info.scopes, expiresAt: info.expiresAt, refreshedAt: now.toISOString() });
-    return { token: stored.accessToken, info };
-  }
+  return keepFresh(ctx, stored, (t) => inspect(app, t), (t) => exchange(app, t), warnings);
 }
 
 // ---------- API ----------

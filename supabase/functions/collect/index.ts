@@ -3,12 +3,14 @@ import { createClient } from 'npm:@supabase/supabase-js@2';
 import type { Collector, Platform, StoredToken } from './types.ts';
 import { collectYouTube } from './youtube.ts';
 import { collectInstagram } from './instagram.ts';
+import { collectThreads, connectThreads } from './threads.ts';
 import { loadToken, saveSnapshot, saveToken } from './store.ts';
 
 // 플랫폼을 추가할 때는 여기 한 줄과 수집기 파일 하나만 더한다.
 const collectors: Partial<Record<Platform, Collector>> = {
   youtube: collectYouTube,
   instagram: collectInstagram,
+  threads: collectThreads,
 };
 
 const db = createClient(
@@ -25,7 +27,26 @@ function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 }
 
+// 쓰레드 연결 주소. 메타 앱 설정의 "유효한 OAuth 리디렉션 URI"에 이 값을 그대로 넣는다.
+const THREADS_REDIRECT = `${Deno.env.get('SUPABASE_URL')}/functions/v1/collect/threads`;
+
+function envSecret(name: string): string {
+  const value = Deno.env.get(name);
+  if (!value) throw new Error(`비밀 값 ${name} 이(가) 설정되지 않음`);
+  return value;
+}
+
 Deno.serve(async (req) => {
+  const url = new URL(req.url);
+  if (req.method === 'GET' && /\/threads\/?$/.test(url.pathname)) {
+    const known = ['THREADS_APP_SECRET'].map((n) => Deno.env.get(n)).filter((v): v is string => Boolean(v));
+    return connectThreads(url, {
+      secret: envSecret,
+      saveToken: (token) => saveToken(db, 'threads', token),
+      redirectUri: THREADS_REDIRECT,
+      redact: (text) => known.reduce((t, s) => t.replaceAll(s, '***'), text),
+    });
+  }
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
 
   const { data: authorized, error: authError } = await db.rpc('collector_secret_ok', {
@@ -50,8 +71,7 @@ Deno.serve(async (req) => {
 
   const usedSecrets: string[] = [];
   const secret = (name: string) => {
-    const value = Deno.env.get(name);
-    if (!value) throw new Error(`비밀 값 ${name} 이(가) 설정되지 않음`);
+    const value = envSecret(name);
     usedSecrets.push(value);
     return value;
   };
