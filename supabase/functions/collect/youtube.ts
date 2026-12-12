@@ -1,17 +1,23 @@
 // 유튜브 수집기 (YouTube Data API v3).
 // 연결: 사람이 연결 주소(GET .../collect/youtube)를 한 번 열어 채널 주인 구글 계정으로 "허용"을 누르면,
 //   connectYouTube 가 갱신 토큰(refresh token)을 받아 Vault 에 둔다. 토큰은 화면에 나오지 않는다.
-//   수집할 때마다 갱신 토큰으로 1시간짜리 접근 토큰을 새로 받는다.
-//   연결 전에는 API 키(YOUTUBE_API_KEY)로 공개 수치만 읽는다.
+//   수집할 때마다 갱신 토큰으로 1시간짜리 접근 토큰을 새로 받는다. 이것이 정책의 "30일마다 허용 여부 확인"도 겸한다.
+//   API 키(허용 없이 받는 공개 수치)는 쓰지 않는다. 그렇게 받은 통계는 30일까지만 보관할 수 있어서다.
 // 권한: youtube.readonly 하나(읽기 전용). 이 밖의 권한이 있으면 토큰을 쓰지 않는다.
 // 확인한 공식 문서 (2026-12):
-//   개인 모드: 만든 구글 계정만 허용 가능, 앱 검수·7일 만료·미확인 앱 화면 없음
-//     - support.google.com/cloud/answer/15549945, 15544987
+//   앱은 일반(External) 앱을 프로덕션(In production)으로 게시해 쓴다 - support.google.com/cloud/answer/15549945
+//     External·프로덕션 앱은 구글 계정이 있는 누구나 허용 가능(브랜드 계정 채널도 연결됨을 2026-12-13 직접 확인)
+//     7일 만료는 "테스트" 상태에만 적용. 개인 모드는 만든 계정만 허용 가능해 브랜드 계정이 거절됨
+//     100명 미만이 쓰는 앱은 검수 없이 "확인되지 않은 앱" 경고를 넘겨 사용 가능 - support.google.com/cloud/answer/13464323
 //   권한 창 accounts.google.com/o/oauth2/v2/auth (access_type=offline, prompt=consent),
 //   코드 교환·갱신 oauth2.googleapis.com/token
 //     - developers.google.com/identity/protocols/oauth2/web-server
 //   갱신 토큰은 6개월 안 쓰거나 사람이 권한을 끊으면 무효 - developers.google.com/identity/protocols/oauth2
-//   API 키로 받은 통계는 30일까지만 보관 가능(III.E.4.b) - developers.google.com/youtube/terms/developer-policies
+//   보관 규칙 - developers.google.com/youtube/terms/developer-policies
+//     본인 허용으로 받은 조회수 같은 통계는 필요한 동안 보관 가능, 30일마다 허용 여부와 영상 삭제 여부 확인(III.E.4.b)
+//     허용 없이(API 키) 받은 통계는 30일까지만(III.E.4.b, d)
+//     사람이 구글 보안 설정에서 권한을 끊으면 30일 안에 저장한 유튜브 기록을 지워야 함(III.D.2.3)
+//     지난 값은 시점을 함께 보여 주면 표시 가능(III.E.4.f)
 import type { Collector, CollectorContext, PostSnapshot, StoredToken } from './types.ts';
 import { SCOPE_DAYS } from './types.ts';
 import { saveWithRetry } from './meta_token.ts';
@@ -25,17 +31,14 @@ const MAX_PAGES = 20;
 // 쇼츠 최대 길이 3분. Data API 에 쇼츠 표시가 없어 길이로 추정한다.
 const SHORT_MAX_SECONDS = 180;
 
+const NOT_CONNECTED = '유튜브가 아직 연결되지 않음: 안내서의 연결 주소를 열어 "허용"을 눌러 주세요';
 const DISCONNECTED = '유튜브 연결이 끊겼음(권한 해제 또는 6개월 미사용): 안내서의 연결 주소를 다시 열어 주세요';
 const CODE_EXPIRED = '연결 요청이 만료되었음: 연결 주소를 처음부터 다시 열어 주세요';
 
-type Auth = { key: string } | { bearer: string };
-
-async function call(path: string, params: Record<string, string>, auth: Auth) {
+async function call(path: string, params: Record<string, string>, bearer: string) {
   const url = new URL(`${API}/${path}`);
   for (const [k, v] of Object.entries(params)) url.searchParams.set(k, v);
-  if ('key' in auth) url.searchParams.set('key', auth.key);
-  const headers: Record<string, string> = 'bearer' in auth ? { Authorization: `Bearer ${auth.bearer}` } : {};
-  const res = await fetch(url, { headers, signal: AbortSignal.timeout(20_000) });
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${bearer}` }, signal: AbortSignal.timeout(20_000) });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`YouTube ${path} ${res.status}: ${body?.error?.message ?? 'unknown error'}`);
   return body;
@@ -70,22 +73,22 @@ function checkScopes(granted: string | undefined): string[] {
   return scopes;
 }
 
-async function myChannel(auth: Auth) {
-  const body = await call('channels', { part: 'snippet,statistics,contentDetails', mine: 'true' }, auth);
+async function myChannel(bearer: string) {
+  const body = await call('channels', { part: 'snippet,statistics,contentDetails', mine: 'true' }, bearer);
   const ch = body.items?.[0];
   if (!ch) throw new Error('이 구글 계정에 유튜브 채널이 없음: 권한 창에서 채널을 고르는 화면이 나오면 수집할 채널을 골라 주세요');
   return ch;
 }
 
 // 사람이 비밀 값에 넣은 채널(핸들 또는 UC 로 시작하는 ID)과 허용한 채널이 같은지 ID 로 비교한다.
-async function configuredChannelId(wanted: string, auth: Auth): Promise<string | null> {
+async function configuredChannelId(wanted: string, bearer: string): Promise<string | null> {
   if (/^UC[\w-]{22}$/.test(wanted)) return wanted;
-  const body = await call('channels', { part: 'id', forHandle: wanted }, auth);
+  const body = await call('channels', { part: 'id', forHandle: wanted }, bearer);
   return body.items?.[0]?.id ?? null;
 }
 
 // 연결 주소. 코드 없이 열면 구글 권한 창으로 보내고, 허용 후 돌아오면 갱신 토큰을 받아 저장한다.
-// 개인 모드 앱은 만든 구글 계정만 허용할 수 있다. 그래도 허용한 채널이 YOUTUBE_CHANNEL 과 다르면 저장하지 않는다.
+// 누구나 허용할 수 있는 앱이라, 허용한 채널이 YOUTUBE_CHANNEL 과 다르면 저장하지 않는다.
 export async function connectYouTube(url: URL, deps: ConnectDeps): Promise<Response> {
   const now = Date.now();
   try {
@@ -119,10 +122,9 @@ export async function connectYouTube(url: URL, deps: ConnectDeps): Promise<Respo
     }, CODE_EXPIRED);
     if (!body.refresh_token) throw new Error('구글이 갱신 토큰을 주지 않음: 연결 주소를 처음부터 다시 열어 주세요');
     const scopes = checkScopes(body.scope);
-    const auth = { bearer: body.access_token };
-    const ch = await myChannel(auth);
+    const ch = await myChannel(body.access_token);
     const wanted = deps.secret('YOUTUBE_CHANNEL');
-    if (await configuredChannelId(wanted, auth) !== ch.id) {
+    if (await configuredChannelId(wanted, body.access_token) !== ch.id) {
       throw new Error(`허용한 채널(${ch.snippet?.title ?? ch.id})이 YOUTUBE_CHANNEL(${wanted})과 다름: 권한 창에서 수집할 채널을 골라 주세요`);
     }
     await deps.saveToken({
@@ -178,7 +180,7 @@ function durationSeconds(iso: string): number {
 
 // 업로드 목록은 최신순이다. 날짜가 있는 항목이 모두 기준일보다 오래된 쪽이 나오면 멈춘다.
 // 비공개·삭제 영상은 날짜가 없어서 판단에서 뺀다.
-async function recentVideoIds(uploads: string, days: number, auth: Auth, warnings: string[]): Promise<string[]> {
+async function recentVideoIds(uploads: string, days: number, bearer: string, warnings: string[]): Promise<string[]> {
   const cutoff = Date.now() - days * 86_400_000;
   const ids = new Set<string>();
   let pageToken: string | undefined;
@@ -188,7 +190,7 @@ async function recentVideoIds(uploads: string, days: number, auth: Auth, warning
       playlistId: uploads,
       maxResults: '50',
       ...(pageToken ? { pageToken } : {}),
-    }, auth);
+    }, bearer);
     let dated = 0;
     let recent = 0;
     for (const item of body.items ?? []) {
@@ -206,32 +208,20 @@ async function recentVideoIds(uploads: string, days: number, auth: Auth, warning
   return [...ids];
 }
 
-// 연결 전 방식: API 키로 비밀 값 YOUTUBE_CHANNEL 의 공개 수치를 읽는다.
-async function publicChannel(key: string) {
-  const channel = Deno.env.get('YOUTUBE_CHANNEL');
-  if (!channel) throw new Error('비밀 값 YOUTUBE_CHANNEL 이(가) 설정되지 않음');
-  const body = await call('channels', {
-    part: 'statistics,contentDetails',
-    ...(/^UC[\w-]{22}$/.test(channel) ? { id: channel } : { forHandle: channel }),
-  }, { key });
-  const ch = body.items?.[0];
-  if (!ch) throw new Error(`YouTube 채널을 찾지 못함: ${channel}`);
-  return ch;
-}
-
 export const collectYouTube: Collector = async (ctx) => {
   const warnings: string[] = [];
   const stored = await ctx.loadToken();
-  const auth: Auth = stored ? { bearer: await accessToken(ctx, stored) } : { key: ctx.secret('YOUTUBE_API_KEY') };
-  const ch = 'bearer' in auth ? await myChannel(auth) : await publicChannel(auth.key);
+  if (!stored) throw new Error(NOT_CONNECTED);
+  const bearer = await accessToken(ctx, stored);
+  const ch = await myChannel(bearer);
 
-  const ids = await recentVideoIds(ch.contentDetails.relatedPlaylists.uploads, SCOPE_DAYS[ctx.scope], auth, warnings);
+  const ids = await recentVideoIds(ch.contentDetails.relatedPlaylists.uploads, SCOPE_DAYS[ctx.scope], bearer, warnings);
   const posts: PostSnapshot[] = [];
   for (let i = 0; i < ids.length; i += 50) {
     const body = await call('videos', {
       part: 'snippet,statistics,contentDetails',
       id: ids.slice(i, i + 50).join(','),
-    }, auth);
+    }, bearer);
     for (const v of body.items ?? []) {
       // 예정·진행 중인 방송은 길이와 수치가 확정되지 않아 끝난 뒤부터 기록한다.
       if (v.snippet.liveBroadcastContent !== 'none') continue;

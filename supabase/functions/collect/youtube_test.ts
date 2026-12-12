@@ -41,12 +41,10 @@ function mockFetch(routes: Record<string, Route>) {
 }
 
 const SECRETS: Record<string, string> = {
-  YOUTUBE_API_KEY: 'APIKEY',
   YOUTUBE_CLIENT_ID: 'client-1.apps.googleusercontent.com',
   YOUTUBE_CLIENT_SECRET: 'GSECRET',
   YOUTUBE_CHANNEL: '@me',
 };
-Deno.env.set('YOUTUBE_CHANNEL', '@me');
 
 function makeCtx(stored: StoredToken | null) {
   const saved: StoredToken[] = [];
@@ -94,21 +92,17 @@ const routes = (over: Record<string, Route> = {}): Record<string, Route> => ({
 
 const youtubeCalls = (calls: Call[]) => calls.filter((c) => c.url.host === 'www.googleapis.com');
 
-Deno.test('연결 전에는 API 키로 YOUTUBE_CHANNEL 의 공개 수치를 읽는다', async () => {
+Deno.test('연결 전이면 API 키로 읽지 않고 연결 주소를 열라고 알린다', async () => {
   const m = mockFetch(routes());
   try {
-    const snap = await collectYouTube(makeCtx(null).ctx);
-    assertEquals(snap.account, { followers: 120, totalViews: 5000, viewsDay: null });
-    assertEquals(snap.posts.map((p) => [p.externalId, p.format, p.views, p.likes]), [['v1', 'video', 300, 9], ['v2', 'short', 80, null]]);
-    assert(youtubeCalls(m.calls).every((c) => c.url.searchParams.get('key') === 'APIKEY' && c.authorization === null));
-    assertEquals(m.calls[0].url.searchParams.get('forHandle'), '@me');
-    assert(!m.calls.some((c) => c.url.host === 'oauth2.googleapis.com'));
+    await assertRejects(() => collectYouTube(makeCtx(null).ctx), Error, '연결 주소를 열어');
+    assertEquals(m.calls, []);
   } finally {
     m.restore();
   }
 });
 
-Deno.test('연결 뒤에는 갱신 토큰으로 접근 토큰을 받아 내 채널(mine)을 읽고, API 키는 쓰지 않는다', async () => {
+Deno.test('갱신 토큰으로 접근 토큰을 받아 내 채널(mine)을 읽고, API 키는 쓰지 않는다', async () => {
   const m = mockFetch(routes());
   try {
     const { ctx, saved } = makeCtx(storedToken());
@@ -128,7 +122,7 @@ Deno.test('연결 뒤에는 갱신 토큰으로 접근 토큰을 받아 내 채�
   }
 });
 
-Deno.test('권한이 끊긴 갱신 토큰이면 API 키로 돌아가지 않고 다시 연결하라고 알린다', async () => {
+Deno.test('권한이 끊긴 갱신 토큰이면 다시 연결하라고 알린다', async () => {
   const m = mockFetch(routes({
     'oauth2.googleapis.com/token': () => ({ status: 400, body: { error: 'invalid_grant', error_description: 'Token has been expired or revoked.' } }),
   }));
