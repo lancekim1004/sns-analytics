@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=dc5110a720';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=03d52db682';
 import {
   addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
-} from './metrics.js?v=dc5110a720';
-import { mountLineChart } from './chart.js?v=dc5110a720';
+} from './metrics.js?v=03d52db682';
+import { mountLineChart } from './chart.js?v=03d52db682';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -15,7 +15,7 @@ const FOLLOWER_WORD = { youtube: '구독자', instagram: '팔로워', threads: '
 // 유튜브 Data API 는 공유 수를 주지 않는다.
 const NO_SHARES = new Set(['youtube']);
 const REFRESH_AFTER_MS = 5 * 60_000;
-const TOKEN_WARN_DAYS = 7;
+const TOKEN_WARN_DAYS = 14;
 const TRACK_DAYS = 90;
 // 시간 기록은 올린 지 7일 안의 글에만 쌓이고 30일 뒤 지워진다.
 const HOURLY_DAYS = 7;
@@ -238,14 +238,15 @@ function statusLineHtml(s) {
   return `<p class="status-line">기록 ${s.daysCollected}일째 · ${when} 지난주와 비교해요</p>`;
 }
 
-// 메타 토큰은 수집기가 자동 갱신한다. 갱신이 계속 실패해 만료가 다가오면 알린다.
+// 쓰레드는 수집기가 자동 갱신한다. 인스타그램은 메타 문서에 서버 쪽 연장 방법이 없어 만료 전에 다시 받아야 할 수 있다.
+// 유튜브는 기한이 없고(infinity), 끊기면 수집 실패로 같은 자리에 뜬다.
 function tokenWarnings(tokens) {
   return tokens.map((t) => {
     const days = Math.floor((Date.parse(t.expires_at) - Date.now()) / 86_400_000);
     if (!(days < TOKEN_WARN_DAYS)) return ''; // 만료 기한이 없으면(infinity) 경고하지 않는다
     const name = PLATFORM_NAME[t.platform];
     const label = days < 0 ? `${name} 연결이 만료됐어요` : `${name} 연결이 ${days === 0 ? '오늘' : `${days}일 뒤`} 만료돼요`;
-    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. 안내서대로 다시 연결해 주세요.</p></div>`;
+    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>만료되면 수집이 멈춰요. 안내서대로 다시 연결해 주세요.</p></div>`;
   }).join('');
 }
 
