@@ -6,7 +6,9 @@
 // 확인한 공식 문서 (2026-12):
 //   페이스북 페이지 연결 필수, 권한 instagram_basic, instagram_manage_insights,
 //   pages_show_list, pages_read_engagement                   - instagram-platform/overview, get-started
-//   GET /me/accounts → /{page}?fields=instagram_business_account - instagram-api-with-facebook-login/get-started
+//   계정 찾기: debug_token 의 granular_scopes.target_ids(허용된 페이지·인스타 계정) → GET /{page}?fields=instagram_business_account
+//     me/accounts 는 비즈니스 포트폴리오에 속한 페이지를 business_management 없이는 주지 않는다 - graph-api/changelog/version17.0
+//     페이지 직접 조회는 "그 페이지에서 작업할 수 있는 사용자의 토큰"이면 된다         - graph-api/reference/page
 //   단기 토큰 → 장기 토큰: GET /oauth/access_token?grant_type=fb_exchange_token (서버에서만)
 //   장기 토큰 약 60일, "만료 전에 갱신할 수 있음"               - facebook-login/guides/access-tokens/get-long-lived
 //   토큰 정보: GET /debug_token (scopes, expires_at, data_access_expires_at)
@@ -75,6 +77,9 @@ interface App {
 interface TokenInfo {
   scopes: string[];
   expiresAt: string;
+  // 사람이 로그인 때 허용한 대상. 비어 있으면 대상을 따로 고르지 않은 토큰이다.
+  pageIds: string[];
+  igIds: string[];
 }
 
 // 토큰의 권한과 만료를 메타에 물어본다. 다른 앱 토큰, 무효 토큰, 권한 이상은 여기서 막는다.
@@ -92,7 +97,15 @@ async function inspect(app: App, token: string): Promise<TokenInfo> {
   if (missing.length) throw new Error(`토큰에 필요한 권한(${missing.join(', ')})이 빠져 있음: 권한을 추가해 다시 받아 주세요`);
   // 토큰 만료와 데이터 접근 만료 중 이른 쪽. 0 은 기한 없음.
   const ends = [d.expires_at, d.data_access_expires_at].filter((t) => typeof t === 'number' && t > 0) as number[];
-  return { scopes, expiresAt: ends.length ? new Date(Math.min(...ends) * 1000).toISOString() : 'infinity' };
+  const granular: { scope: string; target_ids?: (string | number)[] }[] = d.granular_scopes ?? [];
+  const targetsOf = (...names: string[]) =>
+    [...new Set(granular.filter((g) => names.includes(g.scope)).flatMap((g) => g.target_ids ?? []).map(String))];
+  return {
+    scopes,
+    expiresAt: ends.length ? new Date(Math.min(...ends) * 1000).toISOString() : 'infinity',
+    pageIds: targetsOf('pages_show_list', 'pages_read_engagement'),
+    igIds: targetsOf('instagram_basic', 'instagram_manage_insights'),
+  };
 }
 
 async function exchange(app: App, token: string): Promise<string> {
@@ -128,7 +141,7 @@ function seedOf(ctx: CollectorContext): string | null {
 
 // 이번 실행에 쓸 토큰을 정한다. 새로 넣은 토큰이면 60일짜리로 바꿔 저장하고,
 // 저장된 토큰이면 만료가 다가올 때 갱신한다.
-async function usableToken(ctx: CollectorContext, app: App, warnings: string[]): Promise<string> {
+async function usableToken(ctx: CollectorContext, app: App, warnings: string[]): Promise<{ token: string; info: TokenInfo }> {
   const seed = seedOf(ctx);
   const stored = await ctx.loadToken();
   const seedHash = seed ? await sha256Hex(seed) : undefined;
@@ -146,7 +159,7 @@ async function usableToken(ctx: CollectorContext, app: App, warnings: string[]):
       accessToken: token, userId: '', username: null, scopes: info.scopes,
       expiresAt: info.expiresAt, refreshedAt: now.toISOString(), seedHash,
     });
-    return token;
+    return { token, info };
   }
 
   if (!stored) throw new Error(NOT_CONNECTED);
@@ -156,20 +169,22 @@ async function usableToken(ctx: CollectorContext, app: App, warnings: string[]):
     && now.getTime() - Date.parse(stored.refreshedAt) >= REFRESH_MIN_AGE_MS;
   if (!due) {
     if (info.expiresAt !== stored.expiresAt || info.scopes.join() !== stored.scopes.join()) {
-      await saveWithRetry(ctx, { ...stored, ...info });
+      await saveWithRetry(ctx, { ...stored, scopes: info.scopes, expiresAt: info.expiresAt });
     }
-    return stored.accessToken;
+    return { token: stored.accessToken, info };
   }
   try {
     const fresh = await exchange(app, stored.accessToken);
     const freshInfo = await inspect(app, fresh);
-    await saveWithRetry(ctx, { ...stored, accessToken: fresh, ...freshInfo, refreshedAt: now.toISOString() });
-    return fresh;
+    await saveWithRetry(ctx, {
+      ...stored, accessToken: fresh, scopes: freshInfo.scopes, expiresAt: freshInfo.expiresAt, refreshedAt: now.toISOString(),
+    });
+    return { token: fresh, info: freshInfo };
   } catch (e) {
     if (e instanceof Error && e.message.startsWith('갱신한 토큰을 저장하지 못함')) throw e;
     warnings.push(`토큰 자동 갱신 실패, 기존 토큰으로 수집함: ${e instanceof Error ? e.message : String(e)}`);
-    await saveWithRetry(ctx, { ...stored, ...info, refreshedAt: now.toISOString() });
-    return stored.accessToken;
+    await saveWithRetry(ctx, { ...stored, scopes: info.scopes, expiresAt: info.expiresAt, refreshedAt: now.toISOString() });
+    return { token: stored.accessToken, info };
   }
 }
 
@@ -184,15 +199,52 @@ async function graphClient(app: App, token: string): Promise<Graph> {
   return (path, params = {}) => getJson(path, { ...params, access_token: token, appsecret_proof: proof });
 }
 
-async function accountId(graph: Graph, wanted: string | undefined): Promise<string> {
+interface Account {
+  id: string;
+  username?: string;
+}
+
+const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+// 수집할 인스타그램 계정 후보. 허용된 페이지에 연결된 계정을 먼저 보고,
+// 페이지로 못 찾으면 로그인 때 허용된 인스타 계정 ID 를 그대로 쓴다.
+async function candidateAccounts(graph: Graph, info: TokenInfo, warnings: string[]): Promise<Account[]> {
+  const found = new Map<string, Account>();
+  const failures: string[] = [];
+  for (const pageId of info.pageIds) {
+    try {
+      const page = await graph(pageId, { fields: 'instagram_business_account{id,username}' });
+      const ig = page.instagram_business_account;
+      if (ig?.id) found.set(String(ig.id), { id: String(ig.id), username: ig.username });
+    } catch (e) {
+      failures.push(msg(e));
+    }
+  }
+  if (found.size) return [...found.values()];
+  if (info.igIds.length) {
+    if (info.pageIds.length) {
+      warnings.push(`페이지로 인스타그램 계정을 찾지 못해 토큰에 허용된 계정을 바로 씀${failures.length ? `: ${failures[0]}` : ''}`);
+    }
+    return info.igIds.map((id) => ({ id }));
+  }
+  if (failures.length) throw new Error(`허용된 페이지를 읽지 못함: ${failures[0]}`);
+  if (info.pageIds.length) return [];
+  // 대상을 따로 고르지 않은 토큰. 개인 계정이 관리하는 페이지는 목록으로 찾을 수 있다.
   const body = await graph('me/accounts', { fields: 'name,instagram_business_account{id,username}', limit: '100' });
-  const accounts: { id: string; username?: string }[] = (body.data ?? [])
-    .map((p: { instagram_business_account?: { id: string; username?: string } }) => p.instagram_business_account)
-    .filter(Boolean);
+  return (body.data ?? [])
+    .map((p: { instagram_business_account?: Account }) => p.instagram_business_account)
+    .filter(Boolean)
+    .map((a: Account) => ({ id: String(a.id), username: a.username }));
+}
+
+async function pickAccount(graph: Graph, accounts: Account[], wanted: string | undefined): Promise<string> {
   if (wanted) {
-    const hit = accounts.find((a) => a.username === wanted.replace(/^@/, ''));
-    if (!hit) throw new Error(`토큰으로 볼 수 있는 인스타그램 계정 중 ${wanted} 이(가) 없음`);
-    return hit.id;
+    const name = wanted.replace(/^@/, '');
+    for (const a of accounts) {
+      const username = a.username ?? (await graph(a.id, { fields: 'username' })).username;
+      if (username === name) return a.id;
+    }
+    throw new Error(`토큰으로 볼 수 있는 인스타그램 계정 중 ${wanted} 이(가) 없음`);
   }
   if (accounts.length === 1) return accounts[0].id;
   if (accounts.length === 0) {
@@ -318,10 +370,10 @@ function addDays(date: string, days: number): string {
 export const collectInstagram: Collector = async (ctx) => {
   const warnings: string[] = [];
   const app: App = { id: ctx.secret('INSTAGRAM_APP_ID'), secret: ctx.secret('INSTAGRAM_APP_SECRET') };
-  const token = await usableToken(ctx, app, warnings);
+  const { token, info } = await usableToken(ctx, app, warnings);
   const graph = await graphClient(app, token);
 
-  const igId = await accountId(graph, Deno.env.get('INSTAGRAM_ACCOUNT'));
+  const igId = await pickAccount(graph, await candidateAccounts(graph, info, warnings), Deno.env.get('INSTAGRAM_ACCOUNT'));
   const me = await graph(igId, { fields: 'username,followers_count' });
 
   // 오늘 줄의 하루 조회수 = 어제(KST) 하루 조회수. 지난 줄은 늦게 확정된 값으로 고친다.

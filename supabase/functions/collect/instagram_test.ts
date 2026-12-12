@@ -48,13 +48,24 @@ function makeCtx(secrets: Record<string, string>, stored: StoredToken | null = n
 const APP = { INSTAGRAM_APP_ID: '111', INSTAGRAM_APP_SECRET: 'APPSECRET' };
 
 const READ = ['instagram_basic', 'instagram_manage_insights', 'pages_show_list', 'pages_read_engagement', 'public_profile'];
+const granular = (pages: string[], igs: string[]) => [
+  { scope: 'pages_show_list', target_ids: pages },
+  { scope: 'pages_read_engagement', target_ids: pages },
+  { scope: 'instagram_basic', target_ids: igs },
+  { scope: 'instagram_manage_insights', target_ids: igs },
+  { scope: 'public_profile' },
+];
 const debug = (over: Record<string, unknown> = {}) => () => ({
-  data: { app_id: '111', is_valid: true, scopes: READ, expires_at: unix(60 * DAY), data_access_expires_at: unix(90 * DAY), ...over },
+  data: {
+    app_id: '111', is_valid: true, scopes: READ, expires_at: unix(60 * DAY), data_access_expires_at: unix(90 * DAY),
+    granular_scopes: granular(['page1'], ['1784']), ...over,
+  },
 });
 const routes = (over: Record<string, Route> = {}): Record<string, Route> => ({
   '/oauth/access_token': (u) => ({ access_token: `LONG(${u.searchParams.get('fb_exchange_token')})`, token_type: 'bearer' }),
   '/debug_token': debug(),
-  '/me/accounts': () => ({ data: [{ id: 'page1', name: '내 페이지', instagram_business_account: { id: '1784', username: 'me' } }, { id: 'page2', name: '인스타 없음' }] }),
+  '/v27.0/page1': () => ({ id: 'page1', instagram_business_account: { id: '1784', username: 'me' } }),
+  '/me/accounts': () => ({ data: [] }),
   '/v27.0/1784': () => ({ id: '1784', username: 'me', followers_count: 321 }),
   '/1784/insights': (u) => ({ data: [{ name: 'views', period: 'day', total_value: { value: Number(u.searchParams.get('since')) % 1000 } }] }),
   '/1784/media': () => ({
@@ -85,6 +96,9 @@ Deno.test('새로 넣은 토큰을 60일짜리로 바꿔 저장하고 graph.face
     assertEquals(saved[0].seedHash, await sha('SEED'));
     assertEquals(Date.parse(saved[0].expiresAt), unix(60 * DAY) * 1000, '토큰 만료(60일)가 데이터 접근 만료(90일)보다 이르다');
     assert(m.calls.every((u) => u.origin === 'https://graph.facebook.com' && u.pathname.startsWith('/v27.0/')));
+    assert(m.calls.some((u) => u.pathname.endsWith('/page1') && u.searchParams.get('fields')!.includes('instagram_business_account')), '허용된 페이지를 직접 조회');
+    assert(!m.calls.some((u) => u.pathname.endsWith('/me/accounts')), '페이지 목록(me/accounts)은 쓰지 않음');
+    assertEquals(snap.warnings.filter((w) => w.includes('페이지로')).length, 0);
     assertEquals(snap.account.followers, 321);
     assertEquals(snap.posts.map((p) => p.externalId), ['m1', 'm2']);
     const [reel, album] = snap.posts;
@@ -215,11 +229,11 @@ Deno.test('INSTAGRAM_TOKEN 을 새 토큰으로 바꾸면 갈아탄다', async (
 });
 
 Deno.test('계정이 여러 개면 INSTAGRAM_ACCOUNT 로 고르고, 고르지 않았으면 멈춘다', async () => {
-  const two = { '/me/accounts': () => ({ data: [
-    { id: 'p1', instagram_business_account: { id: '1', username: 'first' } },
-    { id: 'p2', instagram_business_account: { id: '1784', username: 'second' } },
-  ] }) };
-  const m = mockFetch(routes(two));
+  const m = mockFetch(routes({
+    '/debug_token': debug({ granular_scopes: granular(['p1', 'p2'], ['1', '1784']) }),
+    '/v27.0/p1': () => ({ instagram_business_account: { id: '1', username: 'first' } }),
+    '/v27.0/p2': () => ({ instagram_business_account: { id: '1784', username: 'second' } }),
+  }));
   try {
     const err = await collectInstagram(makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' }).ctx).catch((e) => e);
     assertMatch(err.message, /INSTAGRAM_ACCOUNT/);
@@ -230,8 +244,32 @@ Deno.test('계정이 여러 개면 INSTAGRAM_ACCOUNT 로 고르고, 고르지 �
   } finally { m.restore(); }
 });
 
-Deno.test('페이지에 인스타그램이 연결되지 않았으면 할 일을 알려 준다', async () => {
-  const m = mockFetch(routes({ '/me/accounts': () => ({ data: [{ id: 'p1', name: '빈 페이지' }] }) }));
+Deno.test('페이지 조회가 막히면 토큰에 허용된 인스타 계정 ID 로 바로 수집하고 이유를 남긴다', async () => {
+  const m = mockFetch(routes({ '/v27.0/page1': () => ({ error: { message: 'Missing permissions', code: 10 } }) }));
+  try {
+    const snap = await collectInstagram(makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' }).ctx);
+    assertEquals(snap.account.followers, 321);
+    assertEquals(snap.posts.length, 2);
+    assert(snap.warnings.some((w) => w.startsWith('페이지로 인스타그램 계정을 찾지 못해') && w.includes('Missing permissions')));
+  } finally { m.restore(); }
+});
+
+Deno.test('허용 대상이 기록되지 않은 토큰은 페이지 목록(me/accounts)으로 찾는다', async () => {
+  const m = mockFetch(routes({
+    '/debug_token': debug({ granular_scopes: [{ scope: 'instagram_basic' }, { scope: 'pages_show_list' }] }),
+    '/me/accounts': () => ({ data: [{ id: 'page1', instagram_business_account: { id: '1784', username: 'me' } }] }),
+  }));
+  try {
+    const snap = await collectInstagram(makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' }).ctx);
+    assertEquals(snap.account.followers, 321);
+  } finally { m.restore(); }
+});
+
+Deno.test('허용된 페이지에 인스타그램이 연결되지 않았으면 할 일을 알려 준다', async () => {
+  const m = mockFetch(routes({
+    '/debug_token': debug({ granular_scopes: granular(['page1'], []) }),
+    '/v27.0/page1': () => ({ id: 'page1' }),
+  }));
   try {
     const err = await collectInstagram(makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' }).ctx).catch((e) => e);
     assertMatch(err.message, /페이스북 페이지에 연결됐는지/);
