@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=956f6cdab4';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=dc5110a720';
 import {
   addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
-} from './metrics.js?v=956f6cdab4';
-import { mountLineChart } from './chart.js?v=956f6cdab4';
+} from './metrics.js?v=dc5110a720';
+import { mountLineChart } from './chart.js?v=dc5110a720';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');

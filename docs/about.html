@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="pages.css">
+  <title>SNS 분석 · 소개</title>
+</head>
+<body>
+<main>
+  <h1>SNS 분석</h1>
+  <p class="muted">개인용 SNS 통계 대시보드</p>
+
+  <p>채널 주인 한 사람이 자기 유튜브·인스타그램·쓰레드 계정의 통계를 한 화면에서 보려고 만든 도구입니다. 다른 사람은 가입하거나 쓸 수 없습니다.</p>
+
+  <h2>하는 일</h2>
+  <ul>
+    <li>매일 아침과 매시간, 각 플랫폼의 공식 API로 구독자·팔로워 수와 게시글별 조회수·좋아요·댓글 수를 읽어 옵니다.</li>
+    <li>읽어 온 숫자를 날짜별로 모아 추이와 게시글 순위를 보여 줍니다.</li>
+    <li>모든 플랫폼에서 <b>읽기 전용 권한만</b> 씁니다. 글을 올리거나 고치거나 지우지 않습니다.</li>
+  </ul>
+
+  <h2>유튜브 데이터</h2>
+  <p>이 도구는 YouTube API 서비스를 사용합니다. 유튜브 권한은 <code>youtube.readonly</code>(유튜브 계정 보기) 하나만 요청합니다. 이 도구를 쓰면 <a href="https://www.youtube.com/t/terms">YouTube 서비스 약관</a>과 <a href="https://policies.google.com/privacy">Google 개인정보처리방침</a>이 함께 적용됩니다.</p>
+
+  <h2>대시보드</h2>
+  <p>통계 화면은 이메일 로그인을 거쳐야 열리고, 회원가입은 막혀 있습니다. 이 페이지와 아래 문서들만 로그인 없이 열립니다.</p>
+  <nav>
+    <a href="about.html">소개</a>
+    <a href="privacy.html">개인정보처리방침</a>
+    <a href="terms.html">이용약관</a>
+  </nav>
+</main>
+</body>
+</html>

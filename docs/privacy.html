@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'">
+  <meta name="referrer" content="no-referrer">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="pages.css">
+  <title>SNS 분석 · 개인정보처리방침</title>
+</head>
+<body>
+<main>
+  <h1>개인정보처리방침</h1>
+  <p class="muted">SNS 분석 · 시행일 2026년 12월 12일</p>
+
+  <p>SNS 분석(이하 "이 도구")은 채널 주인 한 사람이 자기 계정의 통계를 보려고 쓰는 개인용 도구입니다. 이 문서는 이 도구가 어떤 정보를 어디서 받아 어떻게 다루는지 설명합니다.</p>
+
+  <h2>1. 받는 정보</h2>
+  <p>채널 주인이 허용한 자기 계정에서 아래 숫자와 게시글 정보만 받습니다.</p>
+  <ul>
+    <li>유튜브: 구독자 수, 채널 전체 조회수, 영상별 제목·주소·게시 시각·길이·조회수·좋아요 수·댓글 수 (YouTube Data API, <code>youtube.readonly</code>)</li>
+    <li>인스타그램·쓰레드: 팔로워 수, 게시글별 첫 줄·주소·게시 시각·조회수·좋아요·댓글·공유·저장·도달 수 (메타 공식 API, 읽기 전용 권한)</li>
+  </ul>
+
+  <h2>2. 받지 않는 정보</h2>
+  <ul>
+    <li>시청자·팔로워·구독자 개개인의 정보</li>
+    <li>댓글 내용과 댓글 작성자 정보</li>
+    <li>메시지, 비공개 정보, 결제 정보</li>
+  </ul>
+
+  <h2>3. 쓰는 곳</h2>
+  <p>받은 정보는 채널 주인의 통계 대시보드를 보여 주는 데에만 씁니다. 광고, 판매, 다른 서비스와의 공유, 인공지능 학습에는 쓰지 않습니다. 이 도구가 Google API에서 받은 정보를 쓰고 넘기는 방식은 <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API 서비스 사용자 데이터 정책</a>(제한적 사용 요건 포함)을 따릅니다.</p>
+
+  <h2>4. 보관과 보호</h2>
+  <ul>
+    <li>통계 숫자는 데이터베이스(서울 지역)에 날짜별로 보관합니다. 로그인한 채널 주인만 읽을 수 있습니다.</li>
+    <li>시간 단위 기록은 30일, 수집 실행 기록은 14일이 지나면 자동으로 지웁니다.</li>
+    <li>플랫폼 접근 토큰은 서버의 비밀 저장 공간에만 두며, 화면이나 공개 코드에 나오지 않습니다.</li>
+  </ul>
+
+  <h2>5. 권한 해제와 삭제</h2>
+  <ul>
+    <li>구글 계정의 <a href="https://myaccount.google.com/permissions">서드 파티 앱 및 서비스</a> 화면에서 이 도구의 권한을 언제든 끊을 수 있습니다. 끊으면 다음 수집부터 유튜브 정보를 받지 않습니다.</li>
+    <li>저장된 기록은 채널 주인이 데이터베이스에서 직접 지울 수 있습니다.</li>
+  </ul>
+
+  <h2>6. 함께 적용되는 문서</h2>
+  <p>이 도구는 YouTube API 서비스를 사용합니다. <a href="https://www.youtube.com/t/terms">YouTube 서비스 약관</a>과 <a href="https://policies.google.com/privacy">Google 개인정보처리방침</a>이 함께 적용됩니다.</p>
+
+  <h2>7. 문의와 변경</h2>
+  <p>문의는 <a href="https://github.com/lancekim1004/sns-analytics/issues">공개 저장소의 문의 게시판</a>에 남겨 주세요. 이 문서가 바뀌면 이 페이지의 시행일을 고칩니다.</p>
+  <nav>
+    <a href="about.html">소개</a>
+    <a href="privacy.html">개인정보처리방침</a>
+    <a href="terms.html">이용약관</a>
+  </nav>
+</main>
+</body>
+</html>
