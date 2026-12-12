@@ -1,5 +1,5 @@
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2';
-import type { Platform, Snapshot } from './types.ts';
+import type { Platform, Snapshot, StoredToken } from './types.ts';
 
 function check<T>(result: { data: T; error: { message: string } | null }, what: string): T {
   if (result.error) throw new Error(`${what} 저장 실패: ${result.error.message}`);
@@ -25,6 +25,13 @@ export async function saveSnapshot(
     }, { onConflict: 'platform,snapshot_date' }),
     'account_daily',
   );
+  for (const c of snap.viewsDayCorrections ?? []) {
+    check(
+      await db.from('account_daily').update({ views_day: c.viewsDay })
+        .eq('platform', platform).eq('snapshot_date', c.date),
+      'account_daily 보정',
+    );
+  }
   if (snap.posts.length === 0) return;
 
   const saved = check(
@@ -57,5 +64,33 @@ export async function saveSnapshot(
       { onConflict: 'post_id,snapshot_date' },
     ),
     'post_daily',
+  );
+}
+
+// ---------- 토큰 (Vault) ----------
+export async function loadToken(db: SupabaseClient, platform: Platform): Promise<StoredToken | null> {
+  const value = check(await db.rpc('token_get', { target: platform }), '토큰 읽기') as string | null;
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    // 파싱 오류 메시지에는 값 앞부분이 들어가므로 그대로 내보내지 않는다.
+    throw new Error(`Vault 의 token_${platform} 값이 수집기가 저장한 형식이 아님 (직접 넣은 토큰이면 지우고 다시 연결해 주세요)`);
+  }
+}
+
+// 토큰 값은 Vault 에, 만료 시각 등 값이 아닌 정보는 대시보드가 읽는 token_status 에 둔다.
+export async function saveToken(db: SupabaseClient, platform: Platform, token: StoredToken): Promise<void> {
+  check(await db.rpc('token_put', { target: platform, value: JSON.stringify(token) }), '토큰');
+  check(
+    await db.from('token_status').upsert({
+      platform,
+      account_name: token.username,
+      scopes: token.scopes,
+      expires_at: token.expiresAt,
+      refreshed_at: token.refreshedAt,
+      updated_at: new Date().toISOString(),
+    }, { onConflict: 'platform' }),
+    'token_status',
   );
 }

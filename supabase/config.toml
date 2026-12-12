@@ -1,0 +1,8 @@
+# Supabase CLI 설정. 이 파일은 배포 옵션을 기록하려고 둔다.
+project_id = "sns-analytics"
+
+# collect 는 JWT 를 검사하지 않는다. 예약 실행은 x-collector-secret 으로,
+# 인스타그램 연결은 소유자 로그인 확인과 서명된 state 로 스스로 인증한다.
+# 이 값을 빼고 다시 배포하면 예약 수집과 인스타그램 연결이 401 로 멈춘다.
+[functions.collect]
+verify_jwt = false

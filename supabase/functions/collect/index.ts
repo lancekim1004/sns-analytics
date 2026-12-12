@@ -1,12 +1,15 @@
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import { createClient } from 'npm:@supabase/supabase-js@2';
-import type { Collector, Platform } from './types.ts';
+import type { Collector, Platform, StoredToken } from './types.ts';
 import { collectYouTube } from './youtube.ts';
-import { saveSnapshot } from './store.ts';
+import { collectInstagram } from './instagram.ts';
+import { handleConnect } from './connect.ts';
+import { loadToken, saveSnapshot, saveToken } from './store.ts';
 
 // 플랫폼을 추가할 때는 여기 한 줄과 수집기 파일 하나만 더한다.
 const collectors: Partial<Record<Platform, Collector>> = {
   youtube: collectYouTube,
+  instagram: collectInstagram,
 };
 
 const db = createClient(
@@ -24,6 +27,20 @@ function json(body: unknown, status = 200) {
 }
 
 Deno.serve(async (req) => {
+  // 인스타그램 연결 (대시보드에서 시작, 인스타그램 로그인 후 돌아옴). 인증은 connect.ts 가 한다.
+  if (new URL(req.url).pathname.replace(/\/$/, '').endsWith('/instagram/connect')) {
+    return handleConnect(req, {
+      env: (name) => Deno.env.get(name),
+      isOwner: async (jwt) => {
+        const { data, error } = await db.auth.getUser(jwt);
+        if (error || !data.user) return false;
+        const owner = await db.rpc('is_app_owner', { uid: data.user.id });
+        return owner.data === true;
+      },
+      loadToken: () => loadToken(db, 'instagram'),
+      saveToken: (token) => saveToken(db, 'instagram', token),
+    });
+  }
   if (req.method !== 'POST') return json({ error: 'POST only' }, 405);
 
   const { data: authorized, error: authError } = await db.rpc('collector_secret_ok', {
@@ -54,11 +71,25 @@ Deno.serve(async (req) => {
     return value;
   };
   const redact = (text: string) => usedSecrets.reduce((t, s) => t.replaceAll(s, '***'), text);
+  const today = koreaToday();
+  const ctx = {
+    today,
+    secret,
+    loadToken: async () => {
+      const token = await loadToken(db, platform);
+      if (token) usedSecrets.push(token.accessToken);
+      return token;
+    },
+    saveToken: async (token: StoredToken) => {
+      usedSecrets.push(token.accessToken);
+      await saveToken(db, platform, token);
+    },
+  };
 
   let result: { status: 'success' | 'partial' | 'failed'; posts: number | null; error: string | null };
   try {
-    const snap = await collect(secret);
-    await saveSnapshot(db, platform, koreaToday(), snap);
+    const snap = await collect(ctx);
+    await saveSnapshot(db, platform, today, snap);
     result = {
       status: snap.warnings.length ? 'partial' : 'success',
       posts: snap.posts.length,

@@ -119,3 +119,5 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .note { color: var(--text-2); font-size: 14px; margin: 6px 0 0; }
 .card > .note:first-child { margin-top: 0; }
 .tabs[hidden] { display: none; }
+.connect { font: inherit; font-weight: 600; color: inherit; background: none; border: 0; padding: 0; cursor: pointer; text-decoration: underline; text-underline-offset: 3px; }
+.warn > b { display: block; }

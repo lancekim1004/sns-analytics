@@ -57,7 +57,7 @@ async function recentVideoIds(uploads: string, key: string, warnings: string[]):
   return [...ids];
 }
 
-export const collectYouTube: Collector = async (secret) => {
+export const collectYouTube: Collector = async ({ secret }) => {
   const key = secret('YOUTUBE_API_KEY');
   const channel = Deno.env.get('YOUTUBE_CHANNEL');
   if (!channel) throw new Error('비밀 값 YOUTUBE_CHANNEL 이(가) 설정되지 않음');

@@ -12,7 +12,9 @@ declare
   n bigint;
   results jsonb := '{}'::jsonb;
   failed jsonb;
-  tables text[] := array['account_daily', 'posts', 'post_daily', 'collection_runs'];
+  tables text[] := array['account_daily', 'posts', 'post_daily', 'collection_runs', 'token_status'];
+  fn text;
+  r text;
   writes text[] := array[
     'insert into public.%I default values',
     'update public.%I set %I = %I',
@@ -20,9 +22,14 @@ declare
   ];
 begin
   insert into auth.users (id, aud, role, email)
-  values (owner_id, 'authenticated', 'authenticated', 'owner@test.invalid'),
-         (stranger_id, 'authenticated', 'authenticated', 'stranger@test.invalid');
-  insert into private.app_owner values (owner_id);
+  values (stranger_id, 'authenticated', 'authenticated', 'stranger@test.invalid');
+  -- 소유자는 한 명뿐이다. 이미 등록돼 있으면 그 소유자로 시험하고, 소유자 표는 건드리지 않는다.
+  select user_id into owner_id from private.app_owner;
+  if owner_id is null then
+    owner_id := gen_random_uuid();
+    insert into auth.users (id, aud, role, email) values (owner_id, 'authenticated', 'authenticated', 'owner@test.invalid');
+    insert into private.app_owner values (owner_id);
+  end if;
 
   -- 수집기(service_role)와 같은 방식(upsert)으로 같은 날 두 번 저장
   set local role service_role;
@@ -41,7 +48,9 @@ begin
     on conflict (post_id, snapshot_date) do update set views = excluded.views, collected_at = now();
   end loop;
   insert into public.collection_runs (platform) values ('youtube');
-  update public.collection_runs set status = 'success', finished_at = now() where platform = 'youtube';
+  insert into public.token_status (platform, expires_at, refreshed_at)
+  values ('threads', now() + interval '60 days', now()) on conflict (platform) do nothing;
+  update public.collection_runs set status = 'success', finished_at = now() where platform = 'youtube' and status = 'running';
   reset role;
 
   select count(*) into n from public.account_daily where snapshot_date = test_day;
@@ -99,6 +108,13 @@ begin
   end;
   reset role;
 
+  -- 토큰과 소유자 확인 함수는 수집기(service_role)만 실행 가능
+  foreach fn in array array['public.token_get(public.platform)', 'public.token_put(public.platform, text)', 'public.is_app_owner(uuid)'] loop
+    foreach r in array array['anon', 'authenticated'] loop
+      results := results || jsonb_build_object(fn || ':' || r || '_no_execute', not has_function_privilege(r, fn, 'execute'));
+    end loop;
+  end loop;
+
   -- 소유자는 한 명만 등록 가능
   begin
     insert into private.app_owner values (stranger_id);
@@ -110,7 +126,7 @@ begin
   select coalesce(jsonb_object_agg(key, value), '{}'::jsonb) into failed
   from jsonb_each(results) where value <> 'true'::jsonb;
 
-  if (select count(*) from jsonb_object_keys(results)) <> 4 + 4 * 6 + 2 then
+  if (select count(*) from jsonb_object_keys(results)) <> 4 + 5 * 6 + 2 + 3 * 2 then
     raise exception 'RLS-CHECK FAIL 항목 수가 예상과 다름: %', results;
   elsif failed = '{}'::jsonb then
     raise exception 'RLS-CHECK PASS (%개 항목)', (select count(*) from jsonb_object_keys(results));
