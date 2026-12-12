@@ -13,7 +13,8 @@
 //   장기 토큰 약 60일, "만료 전에 갱신할 수 있음"               - facebook-login/guides/access-tokens/get-long-lived
 //   토큰 정보: GET /debug_token (scopes, expires_at, data_access_expires_at)
 //   appsecret_proof = HMAC-SHA256(key=앱 시크릿, 토큰)          - graph-api/securing-requests
-//   게시글 인사이트 views, shares, 최대 48시간 지연              - instagram-media/insights
+//   게시글 인사이트 views, shares, reach, saved, 릴스만 ig_reels_avg_watch_time.
+//     같은 권한(instagram_manage_insights), 최대 48시간 지연      - instagram-media/insights
 import type { Collector, CollectorContext, PostFormat, PostSnapshot } from './types.ts';
 import { SCOPE_DAYS } from './types.ts';
 import { hmacHex, keepFresh, saveWithRetry, type TokenInfo as BaseTokenInfo } from './meta_token.ts';
@@ -271,38 +272,67 @@ function metricValue(data: { name: string; values?: { value: number }[]; total_v
   return item?.total_value?.value ?? item?.values?.[0]?.value ?? null;
 }
 
+// 게시글 인사이트는 모두 같은 읽기 권한(instagram_manage_insights)으로 받는다.
+// 저장·도달·평균 시청 시간(릴스만, 밀리초)은 형식마다 받을 수 있는 값이 달라서, 거절되면 기본 값만 다시 받는다.
+const BASE_METRICS = ['views', 'shares'];
+const EXTRA_METRICS: Partial<Record<PostFormat, string[]>> = {
+  reel: ['reach', 'saved', 'ig_reels_avg_watch_time'],
+  video: ['reach', 'saved'],
+  photo: ['reach', 'saved'],
+  carousel: ['reach', 'saved'],
+};
+
 async function withInsights(graph: Graph, media: Media[], warnings: string[]): Promise<PostSnapshot[]> {
   const failures: string[] = [];
+  const extraRefused = new Map<PostFormat, string>();
   const out: PostSnapshot[] = new Array(media.length);
   let next = 0;
+
+  async function insights(m: Media, format: PostFormat) {
+    const ask = async (metrics: string[]) => (await graph(`${m.id}/insights`, { metric: metrics.join(',') })).data ?? [];
+    const extra = extraRefused.has(format) ? [] : EXTRA_METRICS[format] ?? [];
+    if (!extra.length) return ask(BASE_METRICS);
+    try {
+      return await ask([...BASE_METRICS, ...extra]);
+    } catch (e) {
+      if (!(e instanceof GraphError)) throw e;
+      const data = await ask(BASE_METRICS);
+      extraRefused.set(format, e.message);
+      return data;
+    }
+  }
+
   async function worker() {
     while (next < media.length) {
       const i = next++;
       const m = media[i];
-      let views: number | null = null;
-      let shares: number | null = null;
+      const format = formatOf(m);
+      let data: Parameters<typeof metricValue>[0] = [];
       try {
-        const body = await graph(`${m.id}/insights`, { metric: 'views,shares' });
-        views = metricValue(body.data ?? [], 'views');
-        shares = metricValue(body.data ?? [], 'shares');
+        data = await insights(m, format);
       } catch (e) {
         failures.push(e instanceof Error ? e.message : String(e));
       }
+      const metric = (name: string) => metricValue(data, name);
       out[i] = {
         externalId: m.id,
         title: titleOf(m.caption),
         url: m.permalink,
         publishedAt: new Date(m.timestamp).toISOString(),
-        format: formatOf(m),
-        views,
+        format,
+        views: metric('views'),
         likes: m.like_count ?? null,
         comments: m.comments_count ?? null,
-        shares,
+        shares: metric('shares'),
+        saves: metric('saved'),
+        reach: metric('reach'),
+        avgWatchMs: metric('ig_reels_avg_watch_time'),
       };
     }
   }
   await Promise.all(Array.from({ length: INSIGHT_CONCURRENCY }, worker));
   if (failures.length) warnings.push(`게시글 ${failures.length}개의 조회수를 받지 못함: ${failures[0]}`);
+  for (const [format, message] of extraRefused) warnings.push(`${format} 게시글의 저장·도달 값을 받지 못함: ${message}`);
   return out;
 }
 

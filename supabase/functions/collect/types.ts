@@ -12,6 +12,10 @@ export interface PostSnapshot {
   likes: number | null;
   comments: number | null;
   shares: number | null;
+  // 인스타그램만 주는 값. 다른 플랫폼은 비워 둔다.
+  saves?: number | null;
+  reach?: number | null;
+  avgWatchMs?: number | null;
 }
 
 export interface Snapshot {

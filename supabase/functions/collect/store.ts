@@ -65,7 +65,10 @@ export async function saveSnapshot(
     'posts',
   );
   const idOf = new Map((saved ?? []).map((row: { id: number; external_id: string }) => [row.external_id, row.id]));
-  const values = (p: PostSnapshot) => ({ views: p.views, likes: p.likes, comments: p.comments, shares: p.shares });
+  const values = (p: PostSnapshot) => ({
+    views: p.views, likes: p.likes, comments: p.comments, shares: p.shares,
+    saves: p.saves ?? null, reach: p.reach ?? null, avg_watch_ms: p.avgWatchMs ?? null,
+  });
 
   if (scope === 'full') {
     check(

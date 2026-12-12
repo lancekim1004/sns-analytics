@@ -77,7 +77,11 @@ const routes = (over: Record<string, Route> = {}): Record<string, Route> => ({
     ],
     paging: { cursors: { after: 'c1' } },
   }),
-  '/m1/insights': () => ({ data: [{ name: 'views', values: [{ value: 900 }] }, { name: 'shares', values: [{ value: 4 }] }] }),
+  '/m1/insights': (u) => {
+    const asked = u.searchParams.get('metric')!.split(',');
+    const all: Record<string, number> = { views: 900, shares: 4, reach: 700, saved: 12, ig_reels_avg_watch_time: 4200 };
+    return { data: asked.map((name) => ({ name, values: [{ value: all[name] }] })) };
+  },
   '/m2/insights': () => ({ error: { message: 'unsupported', code: 10 } }),
   ...over,
 });
@@ -104,6 +108,7 @@ Deno.test('새로 넣은 토큰을 60일짜리로 바꿔 저장하고 graph.face
     assertEquals(snap.posts.map((p) => p.externalId), ['m1', 'm2']);
     const [reel, album] = snap.posts;
     assertEquals([reel.format, reel.title, reel.views, reel.shares, reel.likes], ['reel', '첫 줄 제목', 900, 4, 10]);
+    assertEquals([reel.saves, reel.reach, reel.avgWatchMs], [12, 700, 4200], '릴스는 저장·도달·평균 시청 시간까지');
     assertEquals([album.format, album.title, album.views], ['carousel', null, null]);
     assert(snap.warnings.some((w) => w.includes('게시글 1개의 조회수')));
     const day = (d: string) => (Date.parse(`${d}T00:00:00+09:00`) / 1000) % 1000;
@@ -327,5 +332,20 @@ Deno.test('매시간 수집은 7일 안의 글과 팔로워만 읽고 하루 조
     assertEquals(snap.account.viewsDay, null);
     assertEquals(snap.viewsDayCorrections, []);
     assert(!m.calls.some((u) => u.pathname.endsWith('/1784/insights')), '계정 하루 조회수를 부르지 않음');
+  } finally { m.restore(); }
+});
+
+Deno.test('저장·도달 값을 거절당해도 조회수와 공유는 다시 받고, 거절 사유를 알린다', async () => {
+  const m = mockFetch(routes({
+    '/m1/insights': (u) => (u.searchParams.get('metric') === 'views,shares'
+      ? { data: [{ name: 'views', values: [{ value: 900 }] }, { name: 'shares', values: [{ value: 4 }] }] }
+      : { error: { message: 'metric not supported', code: 100 } }),
+  }));
+  const { ctx } = makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' });
+  try {
+    const snap = await collectInstagram(ctx);
+    const reel = snap.posts.find((p) => p.externalId === 'm1')!;
+    assertEquals([reel.views, reel.shares, reel.saves, reel.reach, reel.avgWatchMs], [900, 4, null, null, null]);
+    assert(snap.warnings.some((w) => w.startsWith('reel 게시글의 저장·도달 값을 받지 못함')));
   } finally { m.restore(); }
 });
