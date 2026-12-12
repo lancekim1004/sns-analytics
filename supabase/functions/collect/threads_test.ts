@@ -1,7 +1,8 @@
 // 실행: npx -y deno@latest test --allow-env supabase/functions/collect/threads_test.ts
 // 쓰레드 API 응답을 흉내 낸 가짜 fetch 로 연결과 수집을 확인한다(네트워크를 쓰지 않는다).
 import { assert, assertEquals, assertMatch, assertRejects } from 'jsr:@std/assert@1';
-import { collectThreads, connectThreads, type ConnectDeps } from './threads.ts';
+import { collectThreads, connectThreads } from './threads.ts';
+import type { ConnectDeps } from './connect.ts';
 import type { CollectorContext, Scope, StoredToken } from './types.ts';
 
 const DAY = 86_400_000;

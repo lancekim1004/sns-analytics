@@ -31,7 +31,8 @@ export interface Snapshot {
   warnings: string[];
 }
 
-// 메타 토큰. Vault 에 JSON 으로 저장한다. 값은 로그와 오류 메시지에서 가려진다.
+// 플랫폼 토큰. Vault 에 JSON 으로 저장한다. 값은 로그와 오류 메시지에서 가려진다.
+// 유튜브는 accessToken 자리에 갱신 토큰(refresh token)을, userId 에 채널 ID 를 둔다.
 export interface StoredToken {
   accessToken: string;
   userId: string;

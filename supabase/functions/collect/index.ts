@@ -2,7 +2,7 @@ import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import type { Collector, Platform, RunKind, StoredToken } from './types.ts';
 import { SCOPE_OF } from './types.ts';
-import { collectYouTube } from './youtube.ts';
+import { collectYouTube, connectYouTube } from './youtube.ts';
 import { collectInstagram } from './instagram.ts';
 import { collectThreads, connectThreads } from './threads.ts';
 import { loadToken, saveSnapshot, saveToken } from './store.ts';
@@ -39,6 +39,8 @@ function json(body: unknown, status = 200, headers: Record<string, string> = {})
 
 // 쓰레드 연결 주소. 메타 앱 설정의 "유효한 OAuth 리디렉션 URI"에 이 값을 그대로 넣는다.
 const THREADS_REDIRECT = `${Deno.env.get('SUPABASE_URL')}/functions/v1/collect/threads`;
+// 유튜브 연결 주소. 구글 OAuth 클라이언트의 "승인된 리디렉션 URI"에 이 값을 그대로 넣는다.
+const YOUTUBE_REDIRECT = `${Deno.env.get('SUPABASE_URL')}/functions/v1/collect/youtube`;
 
 function envSecret(name: string): string {
   const value = Deno.env.get(name);
@@ -158,6 +160,15 @@ Deno.serve(async (req) => {
       secret: envSecret,
       saveToken: (token) => saveToken(db, 'threads', token),
       redirectUri: THREADS_REDIRECT,
+      redact: (text) => known.reduce((t, s) => t.replaceAll(s, '***'), text),
+    });
+  }
+  if (req.method === 'GET' && /\/youtube\/?$/.test(url.pathname)) {
+    const known = ['YOUTUBE_CLIENT_SECRET'].map((n) => Deno.env.get(n)).filter((v): v is string => Boolean(v));
+    return connectYouTube(url, {
+      secret: envSecret,
+      saveToken: (token) => saveToken(db, 'youtube', token),
+      redirectUri: YOUTUBE_REDIRECT,
       redact: (text) => known.reduce((t, s) => t.replaceAll(s, '***'), text),
     });
   }

@@ -13,9 +13,10 @@
 //   계정 views 는 "프로필 조회수"라 저장하지 않는다. 하루 조회수는 대시보드가 게시글 증가분으로 계산한다 - insights
 //   게시글 인사이트 views, likes, replies, reposts, quotes, shares (lifetime) - insights
 //   목록 GET /me/threads: limit 최대 100, since(유닉스 시각), after 커서. 다른 사람 글 재게시는 REPOST_FACADE - reference/user, posts/reposts
-import type { Collector, CollectorContext, PostFormat, PostSnapshot, StoredToken } from './types.ts';
+import type { Collector, CollectorContext, PostFormat, PostSnapshot } from './types.ts';
 import { SCOPE_DAYS } from './types.ts';
-import { hmacHex, keepFresh, type TokenInfo } from './meta_token.ts';
+import { keepFresh, type TokenInfo } from './meta_token.ts';
+import { type ConnectDeps, signState, stateOk, text } from './connect.ts';
 
 const HOST = 'https://graph.threads.com';
 const GRAPH = `${HOST}/v1.0`;
@@ -23,7 +24,6 @@ const DAY_MS = 86_400_000;
 const PAGE_SIZE = 100;
 const MAX_PAGES = 20;
 const INSIGHT_CONCURRENCY = 4;
-const STATE_TTL_MS = 15 * 60_000;
 
 export const REQUIRED_SCOPES = ['threads_basic', 'threads_manage_insights'];
 
@@ -99,28 +99,6 @@ async function longLived(app: App, shortToken: string): Promise<string> {
   return body.access_token;
 }
 
-async function stateFor(app: App, issuedAt: number): Promise<string> {
-  return `${issuedAt}.${await hmacHex(app.secret, `threads-connect.${issuedAt}`)}`;
-}
-
-async function stateOk(app: App, state: string | null, now: number): Promise<boolean> {
-  const issuedAt = Number(state?.split('.')[0]);
-  if (!Number.isFinite(issuedAt) || now - issuedAt > STATE_TTL_MS || issuedAt > now) return false;
-  return state === await stateFor(app, issuedAt);
-}
-
-function text(body: string, status = 200): Response {
-  return new Response(body, { status, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
-}
-
-export interface ConnectDeps {
-  secret: (name: string) => string;
-  saveToken: (token: StoredToken) => Promise<void>;
-  // 메타에 등록한 연결 주소. 권한 창과 코드 교환에 똑같이 보내야 한다.
-  redirectUri: string;
-  redact: (text: string) => string;
-}
-
 // 연결 주소. 코드 없이 열면 쓰레드 권한 창으로 보내고, 허용 후 돌아오면 토큰을 받아 저장한다.
 // 개발 모드 앱은 쓰레드 테스터만 허용할 수 있고, state 서명으로 남이 만든 코드를 끼워 넣는 것을 막는다.
 export async function connectThreads(url: URL, deps: ConnectDeps): Promise<Response> {
@@ -136,11 +114,11 @@ export async function connectThreads(url: URL, deps: ConnectDeps): Promise<Respo
         redirect_uri: deps.redirectUri,
         scope: REQUIRED_SCOPES.join(','),
         response_type: 'code',
-        state: await stateFor(app, now),
+        state: await signState(app.secret, 'threads', now),
       });
       return new Response(null, { status: 302, headers: { Location: authorize.toString() } });
     }
-    if (!await stateOk(app, url.searchParams.get('state'), now)) {
+    if (!await stateOk(app.secret, 'threads', url.searchParams.get('state'), now)) {
       return text('연결 요청이 만료되었거나 올바르지 않습니다. 연결 주소를 처음부터 다시 열어 주세요.', 400);
     }
 
