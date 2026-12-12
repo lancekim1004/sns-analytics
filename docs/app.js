@@ -1,6 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
 import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js';
-import { addDays, buildDataset, collectionHealth, koreaToday, PLATFORMS, rankPosts, summarize } from './metrics.js';
+import {
+  addDays, buildDataset, collectionHealth, growthCurve, koreaToday, MIN_PEERS, PLATFORMS, rankPosts, summarize, trendSeries,
+} from './metrics.js';
+import { mountLineChart } from './chart.js';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -8,11 +11,17 @@ const tabs = document.getElementById('tabs');
 
 const FORMAT_LABEL = { video: '영상', short: '쇼츠', reel: '릴스', photo: '사진', carousel: '여러 장', text: '글' };
 const PLATFORM_NAME = Object.fromEntries(PLATFORMS.map((p) => [p.id, p.name]));
+const FOLLOWER_WORD = { youtube: '구독자', instagram: '팔로워', threads: '팔로워' };
+// 유튜브 Data API 는 공유 수를 주지 않는다.
+const NO_SHARES = new Set(['youtube']);
 const REFRESH_AFTER_MS = 5 * 60_000;
 const TOKEN_WARN_DAYS = 7;
+const TRACK_DAYS = 90;
 
-// platform: null이면 전체, 아니면 그 플랫폼만 (홈 카드와 게시글 화면이 같이 씀)
-const state = { tab: 'home', windowDays: 7, platform: null, data: null, loadedAt: 0 };
+// platform: null이면 전체, 아니면 그 플랫폼만 (홈, 게시글, 추이가 같이 씀). detail: 열어 본 게시글 id.
+const state = { tab: 'home', windowDays: 7, platform: null, trendUnit: 'day', detail: null, data: null, loadedAt: 0 };
+// 화면을 그린 뒤 폭을 재서 넣을 그래프들.
+let pendingCharts = [];
 
 // ---------- 표시 형식 ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
@@ -20,6 +29,9 @@ const compact = new Intl.NumberFormat('ko-KR', { notation: 'compact', maximumFra
 const fmt = (n) => (n == null ? '–' : Math.abs(n) < 10_000 ? n.toLocaleString('ko-KR') : compact.format(n));
 const dateTime = new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', month: 'long', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 const shortDate = (iso) => { const [, m, d] = iso.split('-'); return `${Number(m)}월 ${Number(d)}일`; };
+const slashDate = (iso) => { const [, m, d] = iso.split('-'); return `${Number(m)}/${Number(d)}`; };
+const times = (m) => `${m >= 10 ? Math.round(m) : m.toFixed(1)}배`;
+const waitText = (days) => (days <= 1 ? '내일부터' : `${days}일 뒤부터`);
 
 function whenKorean(iso) {
   const day = koreaToday(Date.parse(iso));
@@ -45,14 +57,15 @@ function deltaHtml(change, before, unit = '') {
 
 // ---------- 데이터 ----------
 async function load() {
-  const since = addDays(koreaToday(), -16);
-  const postsSince = new Date(Date.now() - 106 * 86_400_000).toISOString();
+  // 주별 추이 12주 + 지난주 비교 여유
+  const since = addDays(koreaToday(), -98);
+  const postsSince = new Date(Date.now() - (TRACK_DAYS + 16) * 86_400_000).toISOString();
   const [accounts, posts, runs, tokens] = await Promise.all([
     db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, collected_at').gte('snapshot_date', since),
+    // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다.
     db.from('posts')
       .select('id, platform, title, url, format, published_at, post_daily(snapshot_date, views, likes, comments, shares)')
-      .gte('published_at', postsSince)
-      .gte('post_daily.snapshot_date', since),
+      .gte('published_at', postsSince),
     db.from('collection_runs').select('platform, status, started_at, finished_at, error').order('started_at', { ascending: false }).limit(60),
     db.from('token_status').select('platform, expires_at'),
   ]);
@@ -76,8 +89,7 @@ async function refresh() {
   }
 }
 
-// ---------- 플랫폼 필터 ----------
-// 기록이 하나라도 있는 플랫폼만 고를 수 있다.
+// ---------- 플랫폼 필터 (선택은 위쪽 버튼 줄에서만) ----------
 function availablePlatforms(ds) {
   const has = new Set([...ds.accounts.values()].map((a) => a.platform).concat(ds.posts.map((p) => p.platform)));
   return PLATFORMS.filter((p) => has.has(p.id)).map((p) => p.id);
@@ -101,21 +113,36 @@ function filterHtml(ds) {
 }
 
 // ---------- 홈 ----------
-function verdictHtml(s) {
-  const t = s.total;
-  if (t.viewsChange != null) {
-    const pct = t.viewsPrev7 ? Math.round((t.viewsChange / t.viewsPrev7) * 100) : null;
-    if (t.viewsChange > 0) return `<p class="verdict up">지난주보다 조회수가 ${pct != null ? `${pct}% ` : ''}늘었어요</p>`;
-    if (t.viewsChange < 0) return `<p class="verdict down">지난주보다 조회수가 ${pct != null ? `${Math.abs(pct)}% ` : ''}줄었어요</p>`;
-    return '<p class="verdict">지난주와 조회수가 같아요</p>';
+// 조회수 카드: 7일 합계 → 계산되는 최근 n일 → 누적 순으로, 무엇을 보여 주는지 이름에 적는다.
+function viewsTileHtml(fig, prefix) {
+  let label;
+  let foot;
+  if (fig.kind === 'cumulative') {
+    label = '누적 조회수';
+    foot = `<div class="delta">최근 ${TRACK_DAYS}일 올린 글 합계</div>`;
+  } else if (fig.days < 7) {
+    label = `최근 ${fig.days}일 조회수`;
+    foot = `<div class="delta">7일 합계는 ${waitText(7 - fig.days)}</div>`;
+  } else {
+    label = '최근 7일 조회수';
+    foot = fig.change != null ? `<div>지난주보다 ${deltaHtml(fig.change, fig.prev)}</div>` : '<div class="delta">지난주 비교 전</div>';
   }
-  const followerWait = Math.max(0, 8 - s.daysCollected);
-  const viewWait = Math.max(0, 15 - s.daysCollected);
-  const notes = [
-    followerWait ? `팔로워 비교는 ${followerWait}일 뒤부터 나와요.` : '',
-    viewWait ? `조회수 지난주 비교는 ${viewWait}일 뒤부터 나와요.` : '수집이 빠진 날이 있어 조회수 비교를 잠시 할 수 없어요.',
-  ].filter(Boolean).join(' ');
-  return `<p class="verdict">기록을 쌓는 중이에요 (${s.daysCollected}일째)</p><p class="note">${notes}</p>`;
+  return `<div class="tile"><div class="label">${prefix}${label}</div><div class="value">${fmt(fig.value)}</div>${foot}</div>`;
+}
+
+function viewsShortLabel(fig) {
+  return fig.kind === 'cumulative' ? '누적 조회' : `${fig.days}일 조회`;
+}
+
+function statusLineHtml(s) {
+  const fig = s.total.views;
+  if (fig.kind === 'window' && fig.days === 7 && fig.change != null) {
+    const pct = fig.prev ? Math.round((Math.abs(fig.change) / fig.prev) * 100) : null;
+    if (fig.change > 0) return `<p class="status-line up">지난주보다 조회수가 ${pct != null ? `${pct}% ` : ''}늘었어요</p>`;
+    if (fig.change < 0) return `<p class="status-line down">지난주보다 조회수가 ${pct != null ? `${pct}% ` : ''}줄었어요</p>`;
+    return '<p class="status-line">지난주와 조회수가 같아요</p>';
+  }
+  return `<p class="status-line">기록 ${s.daysCollected}일째 · 지난주 비교는 ${waitText(Math.max(1, 15 - s.daysCollected))}</p>`;
 }
 
 // 메타 토큰은 수집기가 자동 갱신한다. 갱신이 계속 실패해 만료가 다가오면 알린다.
@@ -125,22 +152,22 @@ function tokenWarnings(tokens) {
     if (!(days < TOKEN_WARN_DAYS)) return ''; // 만료 기한이 없으면(infinity) 경고하지 않는다
     const name = PLATFORM_NAME[t.platform];
     const label = days < 0 ? `${name} 연결이 만료됐어요` : `${name} 연결이 ${days === 0 ? '오늘' : `${days}일 뒤`} 만료돼요`;
-    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. 새 토큰을 발급해 Supabase 비밀 값에 넣어 주세요.</p></div>`;
+    return `<div class="warn"><b>⚠ ${esc(label)}</b><p>자동 갱신이 되지 않고 있어요. 안내서대로 다시 연결해 주세요.</p></div>`;
   }).join('');
 }
 
-function healthHtml(health) {
-  const problems = health.filter((h) => ['failed', 'stale', 'partial'].includes(h.state));
-  const connected = health.filter((h) => h.state !== 'none');
-  const lastAt = connected.map((h) => h.lastSuccessAt).filter(Boolean).sort().at(-1);
-  const okLine = lastAt ? `<p class="ok-line">마지막 수집 ${esc(whenKorean(lastAt))}</p>` : '';
-  if (!problems.length) return okLine;
-  return problems.map((h) => {
+function problemsHtml(health) {
+  return health.filter((h) => ['failed', 'stale', 'partial'].includes(h.state)).map((h) => {
     const label = { failed: '수집 실패', stale: '하루 넘게 수집 안 됨', partial: '일부만 수집됨' }[h.state];
     const since = h.lastSuccessAt ? `마지막 성공 ${whenKorean(h.lastSuccessAt)}` : '성공한 수집 없음';
     return `<details class="warn"><summary>⚠ ${esc(h.name)} ${label}</summary>
       <p>${esc(since)}</p>${h.error ? `<p>${esc(h.error)}</p>` : ''}</details>`;
-  }).join('') + okLine;
+  }).join('');
+}
+
+function lastCollectedText(health) {
+  const lastAt = health.map((h) => h.lastSuccessAt).filter(Boolean).sort().at(-1);
+  return lastAt ? `마지막 수집 ${whenKorean(lastAt)}` : '';
 }
 
 function renderHome() {
@@ -148,50 +175,70 @@ function renderHome() {
   const s = summarize(ds);
   const health = collectionHealth(runs);
   const byPlatform = Object.fromEntries(s.rows.map((r) => [r.platform, r]));
-
   const selected = selectedPlatform(ds);
-  const platformRows = health.map((h) => {
-    const r = byPlatform[h.platform];
-    const on = selected === h.platform;
-    const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}${on ? '<span class="viewing">보는 중</span>' : ''}</span>`;
-    if (!r) return `<li><div class="prow">${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></div></li>`;
-    return `<li><button type="button" class="prow" data-platform="${h.platform}" aria-pressed="${on}">${name}
-      <span class="metric num"><small class="muted">팔로워</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
-      <span class="metric num"><small class="muted">7일 조회</small><b>${fmt(r.views7)}</b>${deltaHtml(r.viewsChange, r.viewsPrev7)}</span></button></li>`;
-  }).join('');
-
-  // 카드 수치: 전체면 합계, 플랫폼을 골랐으면 그 플랫폼 줄 (모양이 같다)
-  const v = selected ? byPlatform[selected] ?? {} : s.total;
-  const prefix = selected ? `${esc(PLATFORM_NAME[selected])} · ` : '';
 
   const empty = ds.dates.length === 0 && runs.length === 0 && tokens.length === 0;
   const header = `
     <header class="top">
       <div><h1>오늘의 요약</h1><div class="sub">${empty ? '기록 없음' : `${esc(shortDate(s.endDate))} 수집 기준`}</div></div>
-      <div><button class="icon-btn" data-action="refresh" aria-label="새로고침">↻</button>
-      <button class="icon-btn" data-action="logout">로그아웃</button></div>
+      <button class="icon-btn" data-action="refresh" aria-label="새로고침">↻</button>
     </header>`;
+  const foot = `<footer class="foot"><span>${esc(lastCollectedText(health))}</span>
+    <button type="button" class="text-btn" data-action="logout">로그아웃</button></footer>`;
   if (empty) {
     app.innerHTML = `${header}
-    <div class="card"><p class="verdict">볼 수 있는 기록이 없어요</p>
-      <p class="note">첫 수집 전이거나, 이 계정이 아직 소유자로 등록되지 않았어요.</p></div>`;
+    <div class="card"><p class="status-line">볼 수 있는 기록이 없어요</p>
+      <p class="note">첫 수집 전이거나, 이 계정이 아직 소유자로 등록되지 않았어요.</p></div>${foot}`;
     return;
   }
 
+  // 카드 수치: 전체면 합계, 플랫폼을 골랐으면 그 플랫폼 줄
+  const v = selected ? byPlatform[selected] : s.total;
+  const prefix = selected ? `${esc(PLATFORM_NAME[selected])} · ` : '';
+  const followersLabel = selected ? `${prefix}${FOLLOWER_WORD[selected]}` : '팔로워 합계';
+  const followerWait = Math.max(1, 8 - s.daysCollected);
+  const tiles = v
+    ? `<div class="tiles${selected ? ` picked ${selected}` : ''}">
+        ${viewsTileHtml(v.views, prefix)}
+        <div class="tile"><div class="label">${followersLabel}</div><div class="value">${fmt(v.followers)}</div>
+          ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : `<div class="delta">지난주 비교는 ${waitText(followerWait)}</div>`}</div>
+      </div>`
+    : `<div class="card"><p class="note">${esc(PLATFORM_NAME[selected])} 기록이 아직 없어요.</p></div>`;
+
+  // 플랫폼별 목록은 수치만 보여 준다(선택은 위쪽 버튼 줄).
+  const platformRows = health.map((h) => {
+    const r = byPlatform[h.platform];
+    const name = `<span class="pname"><span class="dot ${h.platform}"></span>${esc(h.name)}</span>`;
+    if (!r) return `<li class="prow">${name}<span class="none">${h.state === 'none' ? '연결 전' : '기록 없음'}</span></li>`;
+    return `<li class="prow">${name}
+      <span class="metric"><small class="muted">${FOLLOWER_WORD[h.platform]}</small><b>${fmt(r.followers)}</b>${deltaHtml(r.followersChange)}</span>
+      <span class="metric"><small class="muted">${viewsShortLabel(r.views)}</small><b>${fmt(r.views.value)}</b>${deltaHtml(r.views.change, r.views.prev)}</span></li>`;
+  }).join('');
+
   app.innerHTML = `${header}
-    ${tokenWarnings(tokens)}${healthHtml(health)}
-    <div class="card">${verdictHtml(s)}</div>
+    ${tokenWarnings(tokens)}${problemsHtml(health)}
     ${filterHtml(ds)}
-    <div class="tiles${selected ? ` picked ${selected}` : ''}">
-      <div class="tile"><div class="label">${prefix}최근 7일 조회수</div><div class="value num">${fmt(v.views7)}</div>
-        ${v.viewsChange != null ? `<div>지난주보다 ${deltaHtml(v.viewsChange, v.viewsPrev7)}</div>` : '<div class="delta">비교 전</div>'}</div>
-      <div class="tile"><div class="label">${selected ? `${prefix}팔로워` : '팔로워 합계'}</div><div class="value num">${fmt(v.followers)}</div>
-        ${v.followersChange != null ? `<div>지난주보다 ${deltaHtml(v.followersChange)}</div>` : '<div class="delta">비교 전</div>'}</div>
-    </div>
-    <div class="card"><h2 class="section-title">플랫폼별 <small class="muted">누르면 위 카드에 그 플랫폼만</small></h2><ul class="platforms">${platformRows}</ul></div>`;
+    ${tiles}
+    ${statusLineHtml(s)}
+    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>
+    ${foot}`;
 }
 
-// ---------- 게시글 순위 ----------
+// ---------- 게시글 ----------
+function statsHtml(p) {
+  return `<div class="stats num">
+    <span>조회 <b>${fmt(p.views)}</b> ${p.viewsChange != null ? deltaHtml(p.viewsChange) : ''}</span>
+    <span>좋아요 <b>${fmt(p.likes)}</b></span>
+    <span>댓글 <b>${fmt(p.comments)}</b></span>
+    ${NO_SHARES.has(p.platform) ? '' : `<span>공유 <b>${fmt(p.shares)}</b></span>`}
+  </div>`;
+}
+
+function multipleBadge(m) {
+  if (!m) return '';
+  return `<span class="badge${m.value >= 1.5 ? ' up' : ''}">평소의 ${times(m.value)}</span>`;
+}
+
 function renderPosts() {
   const { ds } = state.data;
   const selected = selectedPlatform(ds);
@@ -199,30 +246,150 @@ function renderPosts() {
   const scope = selected ? `${PLATFORM_NAME[selected]} ` : '';
   const seg = [7, 30, 90].map((d) => `<button type="button" data-window="${d}" aria-pressed="${d === state.windowDays}">${d}일</button>`).join('');
   const items = ranked.map((p, i) => `
-    <a class="card post" href="${esc(p.url)}" target="_blank" rel="noopener noreferrer">
+    <button type="button" class="card post" data-post="${p.id}">
       <div class="rank num">${i + 1}</div>
       <div>
-        <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(FORMAT_LABEL[p.format] ?? p.format)} · ${esc(ageKorean(p.publishedAt))}</div>
+        <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(FORMAT_LABEL[p.format] ?? p.format)} · ${esc(ageKorean(p.publishedAt))}${multipleBadge(p.multiple)}</div>
         <div class="title">${esc(p.title || '(제목 없음)')}</div>
-        <div class="stats num">
-          <span>조회 <b>${fmt(p.views)}</b> ${p.viewsChange != null ? deltaHtml(p.viewsChange) : ''}</span>
-          <span>좋아요 <b>${fmt(p.likes)}</b></span>
-          <span>댓글 <b>${fmt(p.comments)}</b></span>
-          <span>공유 <b>${fmt(p.shares)}</b></span>
-        </div>
+        ${statsHtml(p)}
       </div>
-    </a>`).join('');
+    </button>`).join('');
+  const noMultiple = ranked.length && ranked.every((p) => !p.multiple)
+    ? `<p class="note hint">"평소의 몇 배" 표시는 같은 플랫폼 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p>` : '';
   app.innerHTML = `
-    <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} 조회수 순 · ▲는 하루 증가</div></div></header>
+    <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} 조회수 순 · 누르면 자세히</div></div></header>
     ${filterHtml(ds)}
     <div class="segmented" role="group" aria-label="기간">${seg}</div>
+    ${noMultiple}
     ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}`;
 }
 
-function renderTrend() {
+function multipleCardHtml(post, m) {
+  const name = PLATFORM_NAME[post.platform];
+  if (!m) {
+    return `<div class="card"><h2 class="section-title">평소 대비</h2>
+      <p class="note">같은 ${esc(name)} 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p></div>`;
+  }
+  const basis = m.basis === 'same-age'
+    ? `올린 지 ${m.age}일째끼리 비교했어요. 같은 ${esc(name)} 게시글 ${m.peers}개의 평균은 ${fmt(Math.round(m.average))}회예요.`
+    : `이 글보다 오래 올라가 있던 ${esc(name)} 게시글 ${m.peers}개의 현재 평균(${fmt(Math.round(m.average))}회)과 비교했어요. 새 글은 배율이 낮게 나올 수 있어요.`;
+  return `<div class="card"><h2 class="section-title">평소 대비</h2>
+    <p class="big-figure">평소의 <b>${times(m.value)}</b></p><p class="note">${basis}</p></div>`;
+}
+
+function renderDetail(id) {
+  const { ds } = state.data;
+  const post = ds.posts.find((p) => p.id === id);
+  if (!post) {
+    state.detail = null;
+    renderPosts();
+    return;
+  }
+  const info = rankPosts(ds, 10_000).find((p) => p.id === id);
+  const curve = growthCurve(post);
+  const known = curve.filter((p) => p.views != null);
+
+  let growth;
+  if (known.length < 2) {
+    growth = `<p class="note">성장 곡선은 며칠 뒤부터 보여요. 매일 아침 기록이 하나씩 쌓여요.${known.length ? ` 지금은 ${known[0].age === 0 ? '게시한 날' : `게시 후 ${known[0].age}일째`} 기록 하나뿐이에요.` : ''}</p>`;
+  } else {
+    const first = known[0].age;
+    const last = known.at(-1).age;
+    const keys = Array.from({ length: last - first + 1 }, (_, i) => String(first + i));
+    const byAge = new Map(curve.map((p) => [String(p.age), p]));
+    pendingCharts.push({
+      slot: 'growth',
+      spec: {
+        title: '게시 후 날짜별 누적 조회수',
+        keys,
+        series: [{ name: '조회수', cls: post.platform, values: keys.map((k) => byAge.get(k)?.views ?? null) }],
+        axisLabel: (k) => (k === '0' ? '게시일' : `${k}일째`),
+        readoutLabel: (k) => `게시 후 ${k}일째${byAge.get(k) ? ` (${shortDate(byAge.get(k).date)})` : ''}`,
+        fmt,
+        zeroBased: true,
+      },
+    });
+    const rows = [...known].reverse().map((p) => `<tr><td>${p.age}일째 (${esc(shortDate(p.date))})</td><td class="num">${fmt(p.views)}</td></tr>`).join('');
+    growth = `<div class="chart" data-chart="growth"></div>
+      <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>누적 조회수</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+  }
+
+  const stat = (label, value, extra = '') => `<div class="stat"><small class="muted">${label}</small><b>${fmt(value)}</b>${extra}</div>`;
   app.innerHTML = `
-    <header class="top"><div><h1>추이</h1></div></header>
-    <div class="card"><p class="note">조회수와 팔로워의 일별·주별 그래프는 6단계에서 추가됩니다.</p></div>`;
+    <header class="top detail-top">
+      <button type="button" class="back" data-action="back">‹ 게시글</button>
+    </header>
+    <div class="card">
+      <div class="meta"><span class="dot ${post.platform}"></span>${esc(PLATFORM_NAME[post.platform])} · ${esc(FORMAT_LABEL[post.format] ?? post.format)} · ${esc(whenKorean(post.published_at))} 게시</div>
+      <h1 class="detail-title">${esc(post.title || '(제목 없음)')}</h1>
+      <div class="stat-grid">
+        ${stat('조회수', info.views, info.viewsChange != null ? `<span class="delta">하루 ${deltaHtml(info.viewsChange)}</span>` : '')}
+        ${stat('좋아요', info.likes)}
+        ${stat('댓글', info.comments)}
+        ${NO_SHARES.has(post.platform) ? '' : stat('공유', info.shares)}
+      </div>
+      <a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>
+    </div>
+    ${multipleCardHtml(post, info.multiple)}
+    <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;
+}
+
+// ---------- 추이 ----------
+function trendCardHtml({ slot, title, platforms, rowsById, field, unit, wait }) {
+  const keys = rowsById[platforms[0]].map((r) => r.key);
+  const series = platforms.map((id) => ({ name: PLATFORM_NAME[id], cls: id, values: rowsById[id].map((r) => r[field]) }));
+  const firstIdx = Math.min(...series.map((s) => { const i = s.values.findIndex((v) => v != null); return i < 0 ? Infinity : i; }));
+  const maxKnown = Math.max(...series.map((s) => s.values.filter((v) => v != null).length));
+  if (maxKnown < 2) {
+    return `<div class="card"><h2 class="section-title">${esc(title)}</h2><p class="note">${esc(wait)}</p></div>`;
+  }
+  const from = Math.min(firstIdx, keys.length - 2);
+  const shownKeys = keys.slice(from);
+  const shown = series.map((s) => ({ ...s, values: s.values.slice(from) }));
+  const partial = new Set(rowsById[platforms[0]].filter((r) => r.partial).map((r) => r.key));
+  const readoutLabel = (k) => (unit === 'day' ? shortDate(k) : `${shortDate(k)} 주${partial.has(k) ? ' (진행 중)' : ''}`);
+  pendingCharts.push({
+    slot,
+    spec: { title, keys: shownKeys, series: shown, axisLabel: slashDate, readoutLabel, fmt, zeroBased: field === 'views' },
+  });
+  const legend = shown.length > 1
+    ? `<div class="legend">${shown.map((s) => `<span><i class="key k-${s.cls}"></i>${esc(s.name)}${s.values.some((v) => v != null) ? '' : ' (기록 쌓는 중)'}</span>`).join('')}</div>`
+    : '';
+  const head = `<tr><th>${unit === 'day' ? '날짜' : '주 (월요일)'}</th>${shown.map((s) => `<th>${esc(s.name)}</th>`).join('')}</tr>`;
+  const rows = shownKeys.map((k, i) => `<tr><td>${esc(readoutLabel(k))}</td>${shown.map((s) => `<td class="num">${fmt(s.values[i])}</td>`).join('')}</tr>`).reverse().join('');
+  const partialNote = field === 'views' && partial.has(shownKeys.at(-1))
+    ? '<p class="note chart-note">마지막 주는 아직 진행 중이라 작게 나와요.</p>' : '';
+  return `<div class="card"><h2 class="section-title">${esc(title)}</h2>${legend}
+    <div class="chart" data-chart="${slot}"></div>${partialNote}
+    <details class="table-view"><summary>숫자로 보기</summary><table><thead>${head}</thead><tbody>${rows}</tbody></table></details></div>`;
+}
+
+function renderTrend() {
+  const { ds } = state.data;
+  const selected = selectedPlatform(ds);
+  const s = summarize(ds);
+  const platforms = selected ? [selected] : s.rows.map((r) => r.platform);
+  const unit = state.trendUnit;
+  const seg = [['day', '일별'], ['week', '주별']]
+    .map(([u, label]) => `<button type="button" data-unit="${u}" aria-pressed="${u === unit}">${label}</button>`).join('');
+  const header = `<header class="top"><div><h1>추이</h1><div class="sub">${unit === 'day' ? '최근 30일, 하루 단위' : '최근 12주, 월요일부터 한 주'}</div></div></header>`;
+  if (!platforms.length) {
+    app.innerHTML = `${header}${filterHtml(ds)}<div class="card"><p class="note">아직 기록이 없어요.</p></div>`;
+    return;
+  }
+  const rowsById = Object.fromEntries(platforms.map((id) => [id, trendSeries(ds, id, s.endDate, unit)]));
+  const followerTitle = selected ? FOLLOWER_WORD[selected] : '팔로워·구독자';
+  const viewsWait = unit === 'day'
+    ? '조회수 그래프는 며칠 뒤부터 보여요. 하루 조회수가 이틀 이상 쌓이면 선이 그려져요.'
+    : '주별 조회수 그래프는 2주 뒤부터 보여요. 한 주 내내 기록이 있어야 그 주 합계가 나와요.';
+  const followersWait = unit === 'day'
+    ? `${followerTitle} 그래프는 ${waitText(Math.max(1, 2 - s.daysCollected))} 보여요. 매일 아침 기록이 하나씩 쌓여요.`
+    : `주별 ${followerTitle} 그래프는 다음 주부터 보여요.`;
+  app.innerHTML = `${header}
+    ${filterHtml(ds)}
+    <div class="segmented" role="group" aria-label="단위">${seg}</div>
+    ${trendCardHtml({ slot: 'views', title: unit === 'day' ? '하루 조회수' : '주간 조회수', platforms, rowsById, field: 'views', unit, wait: viewsWait })}
+    ${trendCardHtml({ slot: 'followers', title: followerTitle, platforms, rowsById, field: 'followers', unit, wait: followersWait })}`;
 }
 
 // ---------- 로그인 ----------
@@ -252,19 +419,32 @@ function render() {
     if (b.dataset.tab === state.tab) b.setAttribute('aria-current', 'page');
     else b.removeAttribute('aria-current');
   }
-  ({ home: renderHome, posts: renderPosts, trend: renderTrend })[state.tab]();
+  pendingCharts = [];
+  if (state.tab === 'posts' && state.detail != null) renderDetail(state.detail);
+  else ({ home: renderHome, posts: renderPosts, trend: renderTrend })[state.tab]();
+  for (const { slot, spec } of pendingCharts) {
+    const host = app.querySelector(`[data-chart="${slot}"]`);
+    if (host) mountLineChart(host, spec);
+  }
+}
+
+function closeDetail() {
+  state.detail = null;
+  render();
 }
 
 tabs.addEventListener('click', (e) => {
   const tab = e.target.closest('button')?.dataset.tab;
   if (!tab || !state.data) return;
+  if (state.detail != null) history.replaceState(null, '');
   state.tab = tab;
+  state.detail = null;
   render();
   window.scrollTo(0, 0);
 });
 
 app.addEventListener('click', async (e) => {
-  const el = e.target.closest('[data-action], [data-window], [data-platform]');
+  const el = e.target.closest('[data-action], [data-window], [data-platform], [data-unit], [data-post]');
   if (!el || el.disabled) return;
   if (el.dataset.platform !== undefined) {
     // 같은 플랫폼을 다시 누르거나 "전체"를 누르면 합계로
@@ -273,12 +453,35 @@ app.addEventListener('click', async (e) => {
     render();
   } else if (el.dataset.window) {
     state.windowDays = Number(el.dataset.window);
-    renderPosts();
+    render();
+  } else if (el.dataset.unit) {
+    state.trendUnit = el.dataset.unit;
+    render();
+  } else if (el.dataset.post) {
+    state.detail = Number(el.dataset.post);
+    // 휴대폰의 뒤로 가기로 목록에 돌아올 수 있게 기록을 하나 남긴다.
+    history.pushState({ detail: state.detail }, '');
+    render();
+    window.scrollTo(0, 0);
+  } else if (el.dataset.action === 'back') {
+    if (history.state?.detail != null) history.back();
+    else closeDetail();
   } else if (el.dataset.action === 'refresh') {
     await refresh();
   } else if (el.dataset.action === 'logout') {
     await db.auth.signOut();
   }
+});
+
+window.addEventListener('popstate', () => {
+  if (state.detail != null && state.data) closeDetail();
+});
+
+// 화면을 돌리거나 폭이 바뀌면 그래프를 새 폭으로 다시 그린다.
+let resizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { if (state.data && (state.tab === 'trend' || state.detail != null)) render(); }, 200);
 });
 
 document.addEventListener('visibilitychange', () => {

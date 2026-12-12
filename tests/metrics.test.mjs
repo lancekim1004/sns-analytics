@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, dailyViews, rankPosts, summarize } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, postMultiple, rankPosts, summarize, trendSeries } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -29,7 +29,7 @@ test('수집이 빠진 날과 그 다음날은 추정하지 않고 비운다', (
   assert.equal(dailyViews(ds, 'youtube', '2026-12-15'), null);
   assert.equal(dailyViews(ds, 'youtube', '2026-12-16'), null);
   const s = summarize(ds, NOW);
-  assert.equal(s.total.views7, null, '빈 날이 낀 7일 합계는 비움');
+  assert.deepEqual(s.total.views, { kind: 'window', days: 4, value: 40, change: null, prev: null }, '빈 날 뒤로 계산되는 날만 합친다');
   assert.equal(s.total.followersChange, 7, '팔로워는 7일 전 기록이 있으면 비교');
 });
 
@@ -37,8 +37,10 @@ test('14일 넘게 쌓이면 지난주 대비 조회수 비교가 나온다', ()
   const ds = youtubeDataset(dates('2026-12-06', 15));
   const s = summarize(ds, NOW);
   assert.equal(s.endDate, '2026-12-20');
-  assert.equal(s.total.views7, 70);
-  assert.equal(s.total.viewsChange, 0);
+  assert.equal(s.total.views.kind, 'window');
+  assert.equal(s.total.views.days, 7);
+  assert.equal(s.total.views.value, 70);
+  assert.equal(s.total.views.change, 0);
   assert.equal(s.total.followers, 114);
 });
 
@@ -46,7 +48,29 @@ test('첫날에는 비교 값이 모두 비어 있다', () => {
   const s = summarize(youtubeDataset(['2026-12-20']), NOW);
   assert.equal(s.total.followers, 100);
   assert.equal(s.total.followersChange, null);
-  assert.equal(s.total.views7, null);
+  assert.deepEqual(s.total.views, { kind: 'cumulative', days: 0, value: 10, change: null, prev: null }, '첫날은 누적 조회수');
+});
+
+test('조회수 카드는 계산되는 날만큼 최근 n일로 보여 준다', () => {
+  const s = summarize(youtubeDataset(dates('2026-12-18', 3)), NOW);
+  assert.deepEqual(s.total.views, { kind: 'window', days: 2, value: 20, change: null, prev: null });
+});
+
+test('합계 조회수 카드는 모든 플랫폼의 하루 조회수가 있어야 n일 합계가 되고, 아니면 누적', () => {
+  const ds = buildDataset({
+    accountRows: [
+      { platform: 'youtube', snapshot_date: '2026-12-20', followers: 5, views_day: null, collected_at: '2026-12-19T21:00:00Z' },
+      { platform: 'instagram', snapshot_date: '2026-12-20', followers: 0, views_day: 125, collected_at: '2026-12-19T21:05:00Z' },
+    ],
+    postRows: [
+      { id: 1, platform: 'youtube', published_at: '2026-12-01T00:00:00Z', post_daily: [{ snapshot_date: '2026-12-20', views: 40 }] },
+      { id: 2, platform: 'instagram', published_at: '2026-12-19T00:00:00Z', post_daily: [{ snapshot_date: '2026-12-20', views: 109 }] },
+    ],
+  });
+  const s = summarize(ds, NOW);
+  assert.deepEqual(s.total.views, { kind: 'cumulative', days: 0, value: 149, change: null, prev: null });
+  const ig = s.rows.find((r) => r.platform === 'instagram');
+  assert.deepEqual(ig.views, { kind: 'window', days: 1, value: 125, change: null, prev: null });
 });
 
 test('플랫폼이 하루 조회수를 주면 그 값을 쓴다', () => {
@@ -96,4 +120,64 @@ test('게시글 순위는 기간 안 게시글을 최신 조회수 순으로', (
   assert.deepEqual(ranked.map((p) => p.id), [2, 1]);
   assert.equal(ranked[1].viewsChange, 30);
   assert.equal(ranked[0].viewsChange, null);
+});
+
+// 게시한 지 age 일째 조회수가 views 인 글을 만든다.
+const post = (id, published, snaps, platform = 'instagram') => ({
+  id, platform, published_at: `${published}T03:00:00Z`,
+  post_daily: Object.entries(snaps).map(([age, views]) => ({ snapshot_date: addDays(published, Number(age)), views })),
+});
+
+test('평소 대비 배율은 올린 지 같은 날수일 때의 평균과 비교한다', () => {
+  const ds = buildDataset({ accountRows: [], postRows: [
+    post(1, '2026-12-10', { 2: 300 }),
+    post(2, '2026-12-01', { 2: 100, 5: 150 }),
+    post(3, '2026-12-02', { 2: 50, 5: 80 }),
+    post(4, '2026-12-03', { 2: 150 }),
+    post(9, '2026-12-03', { 2: 9999 }, 'youtube'),
+  ] });
+  const m = postMultiple(ds, ds.posts[0]);
+  assert.equal(m.basis, 'same-age');
+  assert.equal(m.age, 2);
+  assert.equal(m.peers, 3);
+  assert.equal(m.average, 100);
+  assert.equal(m.value, 3);
+});
+
+test('같은 날수 비교 대상이 모자라면 더 오래된 글들의 현재 평균과 비교하고, 그것도 모자라면 비운다', () => {
+  const ds = buildDataset({ accountRows: [], postRows: [
+    post(1, '2026-12-19', { 1: 60 }),
+    post(2, '2026-12-01', { 19: 100 }),
+    post(3, '2026-12-05', { 15: 200 }),
+    post(4, '2026-12-08', { 12: 300 }),
+  ] });
+  const m = postMultiple(ds, ds.posts[0]);
+  assert.equal(m.basis, 'older');
+  assert.equal(m.average, 200);
+  assert.equal(m.value, 0.3);
+  const few = buildDataset({ accountRows: [], postRows: [post(1, '2026-12-19', { 1: 60 }), post(2, '2026-12-01', { 19: 100 })] });
+  assert.equal(postMultiple(few, few.posts[0]), null);
+  assert.equal(rankPosts(few, 90, NOW)[0].multiple, null);
+});
+
+test('성장 곡선은 게시 후 날수별 누적 조회수', () => {
+  const ds = buildDataset({ accountRows: [], postRows: [post(1, '2026-12-17', { 1: 10, 0: 2, 3: 40 })] });
+  assert.deepEqual(growthCurve(ds.posts[0]).map((p) => [p.age, p.views]), [[0, 2], [1, 10], [3, 40]]);
+});
+
+test('주별 추이는 월요일부터 묶고, 빠진 날이 있는 주의 조회수는 비운다', () => {
+  const ds = youtubeDataset(dates('2026-12-06', 15));
+  const weeks = trendSeries(ds, 'youtube', '2026-12-20', 'week');
+  assert.equal(weeks.length, 12);
+  const [w2, w1, w0] = weeks.slice(-3);
+  assert.equal(w0.key, '2026-12-14');
+  assert.equal(w0.views, 70, '12/14~12/20 하루 조회수 합');
+  assert.equal(w0.followers, 114, '그 주 마지막 팔로워');
+  assert.equal(w0.partial, false);
+  assert.equal(w1.views, 70, '12/7~12/13');
+  assert.equal(w2.views, null, '11/30~12/6 은 기록 첫날(12/6)의 하루 조회수를 몰라 비움');
+  const days = trendSeries(ds, 'youtube', '2026-12-20', 'day');
+  assert.equal(days.length, 30);
+  assert.equal(days.at(-1).views, 10);
+  assert.equal(days.at(-1).followers, 114);
 });

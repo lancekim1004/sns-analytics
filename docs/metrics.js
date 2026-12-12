@@ -10,6 +10,8 @@ export const PLATFORMS = [
 const DAY_MS = 86_400_000;
 const RUN_TIMEOUT_MS = 10 * 60_000;
 const STALE_AFTER_MS = 26 * 3_600_000;
+// 평소 대비 배율을 내려면 비교할 같은 플랫폼 게시글이 이만큼은 있어야 한다.
+export const MIN_PEERS = 3;
 
 export function koreaToday(now = Date.now()) {
   return new Date(now + 9 * 3_600_000).toISOString().slice(0, 10);
@@ -19,6 +21,20 @@ export function addDays(date, n) {
   const d = new Date(`${date}T00:00:00Z`);
   d.setUTCDate(d.getUTCDate() + n);
   return d.toISOString().slice(0, 10);
+}
+
+export function daysBetween(from, to) {
+  return Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / DAY_MS);
+}
+
+// 게시한 날(한국 날짜).
+export function publishedDay(post) {
+  return koreaToday(Date.parse(post.published_at));
+}
+
+function latestSnapshot(post, onOrBefore = '9999-12-31') {
+  const date = [...post.daily.keys()].filter((d) => d <= onOrBefore).sort().at(-1);
+  return date ? { date, ...post.daily.get(date) } : null;
 }
 
 // 조회 결과를 날짜로 찾기 쉬운 모양으로 바꾼다.
@@ -62,6 +78,42 @@ export function windowViews(ds, platform, endDate, days) {
   return sum;
 }
 
+// 조회수 카드에 보여 줄 값.
+// 7일 치 하루 조회수가 있으면 7일 합계와 지난주 비교, 그보다 짧으면 계산되는 최근 n일 합계,
+// 하루 조회수가 아직 없으면(첫날 등) 최근 게시글의 누적 조회수.
+export function viewsFigure(ds, platformIds, endDate) {
+  if (!platformIds.length) return { kind: 'cumulative', days: 0, value: null, change: null, prev: null };
+  const dayTotal = (date) => {
+    const values = platformIds.map((id) => dailyViews(ds, id, date));
+    return values.every((v) => v != null) ? values.reduce((a, b) => a + b, 0) : null;
+  };
+  let days = 0;
+  let value = 0;
+  for (; days < 7; days++) {
+    const v = dayTotal(addDays(endDate, -days));
+    if (v == null) break;
+    value += v;
+  }
+  if (days === 0) return { kind: 'cumulative', days: 0, value: cumulativeViews(ds, platformIds, endDate), change: null, prev: null };
+  if (days < 7) return { kind: 'window', days, value, change: null, prev: null };
+  let prev = 0;
+  for (let i = 7; i < 14; i++) {
+    const v = dayTotal(addDays(endDate, -i));
+    if (v == null) { prev = null; break; }
+    prev += v;
+  }
+  return { kind: 'window', days: 7, value, change: change(value, prev), prev };
+}
+
+// 추적 중인 게시글(최근 90일)의 최신 조회수 합. 조회수를 아는 글이 없으면 null.
+export function cumulativeViews(ds, platformIds, endDate) {
+  const values = ds.posts
+    .filter((p) => platformIds.includes(p.platform))
+    .map((p) => latestSnapshot(p, endDate)?.views)
+    .filter((v) => v != null);
+  return values.length ? values.reduce((a, b) => a + b, 0) : null;
+}
+
 function followersOn(ds, platform, date) {
   return ds.accounts.get(`${platform}|${date}`)?.followers ?? null;
 }
@@ -82,32 +134,22 @@ export function summarize(ds, now = Date.now()) {
 
   const rows = active.map((p) => {
     const followers = followersOn(ds, p.id, endDate);
-    const followersWeekAgo = followersOn(ds, p.id, addDays(endDate, -7));
-    const views7 = windowViews(ds, p.id, endDate, 7);
-    const viewsPrev7 = windowViews(ds, p.id, addDays(endDate, -7), 7);
     return {
       platform: p.id,
       name: p.name,
       followers,
-      followersChange: change(followers, followersWeekAgo),
-      views7,
-      viewsChange: change(views7, viewsPrev7),
-      viewsPrev7,
+      followersChange: change(followers, followersOn(ds, p.id, addDays(endDate, -7))),
+      views: viewsFigure(ds, [p.id], endDate),
     };
   });
 
-  const views7 = sumAll(rows.map((r) => r.views7));
-  const viewsPrev7 = sumAll(rows.map((r) => r.viewsPrev7));
-  const followers = sumAll(rows.map((r) => r.followers));
   return {
     endDate,
     daysCollected: ds.dates.length,
     total: {
-      followers,
+      followers: sumAll(rows.map((r) => r.followers)),
       followersChange: sumAll(rows.map((r) => r.followersChange)),
-      views7,
-      viewsChange: change(views7, viewsPrev7),
-      viewsPrev7,
+      views: viewsFigure(ds, active.map((p) => p.id), endDate),
     },
     rows,
   };
@@ -161,7 +203,75 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
         comments: latest?.comments ?? null,
         shares: latest?.shares ?? null,
         viewsChange: change(latest?.views ?? null, prev?.views ?? null),
+        multiple: postMultiple(ds, p),
       };
     })
     .sort((a, b) => (b.views ?? -1) - (a.views ?? -1) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+}
+
+function mean(values) {
+  return values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+// 평소 대비 배율: 이 글의 최신 조회수 ÷ 같은 플랫폼 다른 글들의 평균.
+// 공정하게 비교하려고 먼저 "올린 지 같은 날수일 때"의 조회수끼리 비교한다(basis 'same-age').
+// 그런 글이 MIN_PEERS 개보다 적으면, 이 글보다 오래 올라가 있던 글들의 현재 조회수 평균과 비교한다
+// (basis 'older', 새 글에 불리한 비교). 그것도 모자라면 null.
+export function postMultiple(ds, post) {
+  const latest = latestSnapshot(post);
+  if (latest?.views == null) return null;
+  const age = daysBetween(publishedDay(post), latest.date);
+  const peers = ds.posts.filter((q) => q.platform === post.platform && q.id !== post.id);
+
+  const sameAge = peers
+    .map((q) => q.daily.get(addDays(publishedDay(q), age))?.views)
+    .filter((v) => v != null);
+  let basis = 'same-age';
+  let values = sameAge;
+  if (sameAge.length < MIN_PEERS) {
+    basis = 'older';
+    values = peers
+      .map((q) => latestSnapshot(q))
+      .filter((l, i) => l?.views != null && daysBetween(publishedDay(peers[i]), l.date) >= age)
+      .map((l) => l.views);
+    if (values.length < MIN_PEERS) return null;
+  }
+  const average = mean(values);
+  if (!average) return null;
+  return { value: latest.views / average, basis, age, peers: values.length, average };
+}
+
+// 게시글 성장 곡선: 게시 후 날수별 누적 조회수.
+export function growthCurve(post) {
+  const start = publishedDay(post);
+  return [...post.daily.keys()].sort()
+    .map((date) => ({ date, age: daysBetween(start, date), views: post.daily.get(date).views ?? null }))
+    .filter((p) => p.age >= 0);
+}
+
+// 추이 그래프 자료. unit 'day' 는 최근 30일, 'week' 는 최근 12주(월요일 시작, 이번 주는 진행 중).
+// 주별 조회수는 그 주의 하루 조회수 합(빠진 날이 있으면 null), 주별 팔로워는 그 주 마지막 기록.
+export function trendSeries(ds, platformId, endDate, unit) {
+  if (unit === 'day') {
+    const dates = Array.from({ length: 30 }, (_, i) => addDays(endDate, i - 29));
+    return dates.map((date) => ({
+      key: date,
+      views: dailyViews(ds, platformId, date),
+      followers: followersOn(ds, platformId, date),
+      partial: false,
+    }));
+  }
+  const weekday = (new Date(`${endDate}T00:00:00Z`).getUTCDay() + 6) % 7; // 월요일 0
+  const thisWeek = addDays(endDate, -weekday);
+  return Array.from({ length: 12 }, (_, i) => addDays(thisWeek, (i - 11) * 7)).map((start) => {
+    const days = Array.from({ length: 7 }, (_, d) => addDays(start, d)).filter((d) => d <= endDate);
+    const views = days.map((d) => dailyViews(ds, platformId, d));
+    const followers = days.map((d) => followersOn(ds, platformId, d)).filter((v) => v != null).at(-1) ?? null;
+    return {
+      key: start,
+      views: views.every((v) => v != null) ? views.reduce((a, b) => a + b, 0) : null,
+      followers,
+      partial: days.length < 7,
+    };
+  });
 }
