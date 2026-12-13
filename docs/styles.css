@@ -192,3 +192,5 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .gone-item { display: block; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line); padding: 10px 0; color: inherit; font: inherit; cursor: pointer; }
 .gone-item .title { font-weight: 600; margin: 2px 0; }
 .gone-item .muted { font-size: 13px; }
+.purge-when { color: var(--text); }
+div.gone-item { cursor: default; }

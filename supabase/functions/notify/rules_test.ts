@@ -1,7 +1,7 @@
 import { assert, assertEquals } from 'jsr:@std/assert@1';
 import {
   breakouts, existingMilestoneKeys, expiries, failures, isQuietHour, type Log, milestones, type Platform, type Post,
-  type Run, type Snapshot, thresholdsUpTo, weekly,
+  purgeAt, purgeNotices, type Run, type Snapshot, thresholdsUpTo, weekly,
 } from './rules.ts';
 
 const NOW = Date.parse('2026-12-20T03:00:00Z'); // 한국 시간 12:00
@@ -114,4 +114,20 @@ Deno.test('주간 요약: 지난주 값이 있으면 나란히 적고, 기록이
   assert(w.body.includes('전체 조회 400'));
   assert(w.body.includes('가장 많이 본 글 「글1」 115회'));
   assert(w.body.includes('7일 넘게 쌓인 뒤'));
+});
+
+Deno.test('삭제 영상 정리: 사라진 뒤 30일이 지난 다음 첫 정리 시각(20:35 UTC)에 지운다', () => {
+  assertEquals(new Date(purgeAt('2026-12-13T12:19:39Z')).toISOString(), '2027-01-12T20:35:00.000Z');
+  assertEquals(new Date(purgeAt('2026-12-13T21:00:00Z')).toISOString(), '2027-01-13T20:35:00.000Z');
+});
+
+Deno.test('삭제 영상 정리: 지우기 3일 전부터 한 번 알리고, 그 전이나 지난 뒤에는 알리지 않는다', () => {
+  const gone = { id: 3, title: '퇴근길', gone_at: '2026-12-13T12:19:39Z' };
+  const at = purgeAt(gone.gone_at);
+  const before = purgeNotices(snap({ now: at - 3 * 24 * H - H, goneVideos: [gone] }));
+  assertEquals(before, []);
+  const notice = purgeNotices(snap({ now: at - 3 * 24 * H + H, goneVideos: [gone] }));
+  assertEquals(notice.map((a) => [a.key, a.kind, a.urgent]), [['purge:3:2026-12-13', 'purge', false]]);
+  assert(notice[0].body.includes('1월 13일 05:35') && notice[0].body.includes('퇴근길'));
+  assertEquals(purgeNotices(snap({ now: at + H, goneVideos: [gone] })), []);
 });

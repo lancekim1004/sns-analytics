@@ -37,6 +37,8 @@ export interface Run {
 export interface Snapshot {
   now: number;
   posts: Post[];
+  // 유튜브에서 사라진(삭제·비공개) 영상. 30일 뒤 지우기 전에 알린다.
+  goneVideos?: { id: number; title: string | null; gone_at: string }[];
   runs: Run[]; // 최근 것부터
   tokens: { platform: Platform; expires_at: string }[];
   // 플랫폼별 가장 최근 계정 수치와 7일 전 하루 기록.
@@ -45,7 +47,7 @@ export interface Snapshot {
   daysCollected: number;
 }
 
-export type Kind = 'breakout' | 'failure' | 'recovery' | 'expiry' | 'milestone' | 'weekly';
+export type Kind = 'breakout' | 'failure' | 'recovery' | 'expiry' | 'milestone' | 'weekly' | 'purge';
 
 export interface Alert {
   key: string; // 같은 알림을 두 번 보내지 않기 위한 이름
@@ -156,6 +158,38 @@ export function expiries(s: Snapshot): Alert[] {
     });
   }
   return out;
+}
+
+// 사라진 유튜브 영상 기록을 지우는 때: 사라진 뒤 30일이 지난 다음의 첫 정리 실행(매일 20:35 UTC).
+// 정리는 DB 예약 작업 private.purge_gone_youtube 가 한다(마이그레이션 youtube_gone_purge). 대시보드도 같은 계산을 쓴다.
+export const PURGE_DAYS = 30;
+const PURGE_UTC_MINUTES = 20 * 60 + 35;
+export const PURGE_NOTICE_DAYS = 3;
+
+export function purgeAt(goneAt: string): number {
+  const due = Date.parse(goneAt) + PURGE_DAYS * DAY;
+  const day = Math.floor(due / DAY) * DAY;
+  const run = day + PURGE_UTC_MINUTES * 60_000;
+  return run > due ? run : run + DAY;
+}
+
+const koreaWhen = (ms: number) => {
+  const d = new Date(ms + 9 * HOUR);
+  return `${d.getUTCMonth() + 1}월 ${d.getUTCDate()}일 ${String(d.getUTCHours()).padStart(2, '0')}:${String(d.getUTCMinutes()).padStart(2, '0')}`;
+};
+
+export function purgeNotices(s: Snapshot): Alert[] {
+  return (s.goneVideos ?? []).flatMap((v) => {
+    const at = purgeAt(v.gone_at);
+    if (at <= s.now || at - s.now > PURGE_NOTICE_DAYS * DAY) return [];
+    return [{
+      key: `purge:${v.id}:${v.gone_at.slice(0, 10)}`,
+      kind: 'purge' as const,
+      title: '유튜브 삭제 영상 기록을 곧 지워요',
+      body: `유튜브에서 삭제된 영상${v.title?.trim() ? ` 「${v.title.trim().slice(0, 40)}」` : ''}의 기록(정보, 날짜별·시간별 조회수)을 ${koreaWhen(at)}에 지워요. 유튜브 정책상 삭제된 영상 기록은 30일까지만 둘 수 있어요. 그 전까지 대시보드 게시글 화면 맨 아래에서 볼 수 있어요.`,
+      urgent: false,
+    }];
+  });
 }
 
 // 1·2·5 로 시작하는 기록선: 10, 20, 50, 100, …

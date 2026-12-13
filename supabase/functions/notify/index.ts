@@ -2,7 +2,7 @@ import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import {
   type Alert, breakouts, existingMilestoneKeys, expiries, failures, isQuietHour, type Log, milestones, type Platform,
-  type Post, type Snapshot, weekly,
+  type Post, purgeNotices, type Snapshot, weekly,
 } from './rules.ts';
 import { generateVapidKeys, type PushMessage, sendPush, type Subscription, type VapidKeys } from './webpush.ts';
 
@@ -89,7 +89,7 @@ function koreaDate(now: number, plusDays = 0) {
 }
 
 async function snapshot(now: number): Promise<Snapshot> {
-  const [posts, runs, tokens, hourly, daily] = await Promise.all([
+  const [posts, runs, tokens, hourly, daily, gone] = await Promise.all([
     db.from('posts')
       .select('id, platform, title, published_at, post_hourly(captured_at, views), post_daily(collected_at, views)')
       .gte('published_at', new Date(now - 100 * DAY).toISOString())
@@ -101,6 +101,7 @@ async function snapshot(now: number): Promise<Snapshot> {
     db.from('account_hourly').select('platform, captured_at, followers, total_views')
       .gte('captured_at', new Date(now - 2 * DAY).toISOString()).order('captured_at', { ascending: false }).limit(200),
     db.from('account_daily').select('platform, snapshot_date, followers, total_views').order('snapshot_date', { ascending: false }),
+    db.from('posts').select('id, title, gone_at').eq('platform', 'youtube').not('gone_at', 'is', null),
   ]);
   type Row = { platform: Platform; followers: number | null; total_views: number | null };
   const postRows = check(posts, '글 읽기') as (Omit<Post, 'hourly' | 'latestDaily'> & {
@@ -129,6 +130,7 @@ async function snapshot(now: number): Promise<Snapshot> {
     weekAgo: dailyRows.filter((r) => r.snapshot_date === weekAgoDate)
       .map((r) => ({ platform: r.platform, followers: r.followers, totalViews: r.total_views })),
     daysCollected: new Set(dailyRows.map((r) => r.snapshot_date)).size,
+    goneVideos: check(gone, '사라진 영상 읽기') as NonNullable<Snapshot['goneVideos']>,
   };
 }
 
@@ -148,9 +150,13 @@ async function readLog(): Promise<LogRow[]> {
   return check(await db.from('notifications').select('key, kind, title, body, urgent, silent, created_at, sent_at, resolved_at'), '알림 기록 읽기') as LogRow[];
 }
 
-async function insertRows(rows: Partial<LogRow>[]) {
-  for (let i = 0; i < rows.length; i += 500) {
-    check(await db.from('notifications').upsert(rows.slice(i, i + 500), { onConflict: 'key', ignoreDuplicates: true }), '알림 기록 쓰기');
+// 여러 줄을 한 번에 쓰면 어느 한 줄에라도 있는 칸은 다른 줄에서 빈 값(null)으로 들어간다.
+// 그래서 줄마다 모든 칸을 채운다(조용한 기록과 보낼 알림이 섞이면 urgent 가 빠져 거절되던 문제).
+type NewLogRow = Pick<LogRow, 'key' | 'kind'> & Partial<Pick<LogRow, 'title' | 'body' | 'urgent' | 'silent'>>;
+async function insertRows(rows: NewLogRow[]) {
+  const full = rows.map((r) => ({ title: null, body: null, urgent: false, silent: false, ...r }));
+  for (let i = 0; i < full.length; i += 500) {
+    check(await db.from('notifications').upsert(full.slice(i, i + 500), { onConflict: 'key', ignoreDuplicates: true }), '알림 기록 쓰기');
   }
 }
 
@@ -173,7 +179,7 @@ async function hourly(now: number) {
   }
   const log: Log = new Map(rows.map((r) => [r.key, { resolved: r.resolved_at != null }]));
   const mile = milestones(s, log);
-  const fresh = [...failures(s, log), ...breakouts(s), ...expiries(s), ...mile.alerts].filter((a) => !log.has(a.key));
+  const fresh = [...failures(s, log), ...breakouts(s), ...expiries(s), ...purgeNotices(s), ...mile.alerts].filter((a) => !log.has(a.key));
   await insertRows([
     ...mile.silent.map((key) => ({ key, kind: 'milestone', silent: true })),
     ...fresh.map((a) => ({ key: a.key, kind: a.kind, title: a.title, body: a.body, urgent: a.urgent })),

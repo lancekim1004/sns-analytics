@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, cumulativeViews, dailyViews, findRebound, growthCurve, hourlyCurve, postMultiple, postRow, postSignal, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, cumulativeViews, dailyViews, findRebound, growthCurve, hourlyCurve, postMultiple, postRow, postSignal, purgeAt, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -369,4 +369,23 @@ test('사라진 글은 순위·합계에서 빠지고, 상세 수치와 같은 �
   assert.equal(twinOf(ds, gone).id, 2);
   assert.equal(twinOf(ds, ds.posts.find((p) => p.id === 2)).id, 1);
   assert.equal(twinOf(ds, ds.posts.find((p) => p.id === 3)), null);
+});
+
+test('직접 연결한 다시 올린 글이 제목보다 먼저 짝이 되고, 삭제된 유튜브 글에는 지울 때를 붙인다', () => {
+  const daily = [{ snapshot_date: '2026-12-19', views: 1, collected_at: '2026-12-18T21:00:00Z' }];
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [
+      { id: 3, platform: 'youtube', title: '옛 제목', url: 'u', format: 'video', published_at: '2026-12-11T16:00:00Z', gone_at: '2026-12-13T12:19:39Z', reuploaded_as: 127, post_daily: daily, post_hourly: [] },
+      { id: 127, platform: 'youtube', title: '새 제목 (움직임 효과)', url: 'u', format: 'video', published_at: '2026-12-13T12:52:00Z', gone_at: null, post_daily: daily, post_hourly: [] },
+      { id: 9, platform: 'youtube', title: '옛 제목', url: 'u', format: 'video', published_at: '2026-12-12T12:52:00Z', gone_at: null, post_daily: daily, post_hourly: [] },
+      { id: 20, platform: 'instagram', title: '릴스', url: 'u', format: 'reel', published_at: '2026-12-12T12:52:00Z', gone_at: '2026-12-13T00:00:00Z', post_daily: daily, post_hourly: [] },
+    ],
+  });
+  const old = ds.gonePosts.find((p) => p.id === 3);
+  assert.equal(twinOf(ds, old).id, 127);
+  assert.equal(twinOf(ds, ds.posts.find((p) => p.id === 127)).id, 3);
+  assert.equal(postRow(ds, old, NOW).purgeAt, '2027-01-12T20:35:00.000Z');
+  assert.equal(postRow(ds, ds.gonePosts.find((p) => p.id === 20), NOW).purgeAt, null);
+  assert.equal(purgeAt('2026-12-13T21:00:00Z'), '2027-01-13T20:35:00.000Z');
 });

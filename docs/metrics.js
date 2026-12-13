@@ -271,6 +271,7 @@ export function postRow(ds, p, now = Date.now()) {
     format: p.format,
     publishedAt: p.published_at,
     goneAt: p.gone_at ?? null,
+    purgeAt: p.gone_at && p.platform === 'youtube' ? purgeAt(p.gone_at) : null,
     views: cur.views,
     likes: cur.likes,
     comments: cur.comments,
@@ -301,10 +302,25 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
     .sort((a, b) => (b.views ?? -1) - (a.views ?? -1) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
 }
 
-// 같은 플랫폼에서 제목이 같은 짝: 사라진 글이면 다시 올린 글, 살아 있는 글이면 사라진 예전 글. 여럿이면 가장 최근 것.
+// 사라진 유튜브 영상 기록을 지우는 때: 사라진 뒤 30일이 지난 다음의 첫 정리 실행(매일 20:35 UTC).
+// 정리는 DB 예약 작업 private.purge_gone_youtube 가 하고, 알림 함수(notify/rules.ts purgeAt)도 같은 계산을 쓴다.
+const PURGE_DAYS = 30;
+const PURGE_UTC_MS = (20 * 60 + 35) * 60_000;
+export function purgeAt(goneAt) {
+  const due = Date.parse(goneAt) + PURGE_DAYS * DAY_MS;
+  const run = Math.floor(due / DAY_MS) * DAY_MS + PURGE_UTC_MS;
+  return new Date(run > due ? run : run + DAY_MS).toISOString();
+}
+
+// 사라진 글과 다시 올린 글의 짝. 직접 연결한 것(사라진 글의 reuploaded_as)이 먼저이고,
+// 없으면 같은 플랫폼에서 제목이 같은 글 가운데 가장 최근 것.
 // 다시 올린 영상과 예전 영상을 게시 후 같은 시점끼리 나란히 보여 줄 때 쓴다(계산하지 않은 조회수 그대로).
 const titleKey = (t) => (t ?? '').replace(/\s+/g, ' ').trim();
 export function twinOf(ds, post) {
+  const linked = post.gone_at
+    ? ds.posts.find((q) => q.id === post.reuploaded_as)
+    : ds.gonePosts.find((q) => q.reuploaded_as === post.id);
+  if (linked) return linked;
   const key = titleKey(post.title);
   if (!key) return null;
   const pool = post.gone_at ? ds.posts : ds.gonePosts;

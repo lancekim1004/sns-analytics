@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=0fcb26e2b4';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=f4058e56da';
 import {
   addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, postRow, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf,
-} from './metrics.js?v=0fcb26e2b4';
-import { mountLineChart } from './chart.js?v=0fcb26e2b4';
+} from './metrics.js?v=f4058e56da';
+import { mountLineChart } from './chart.js?v=f4058e56da';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -96,11 +96,11 @@ async function load() {
   const postsSince = new Date(Date.now() - (TRACK_DAYS + 16) * 86_400_000).toISOString();
   const hourlySince = new Date(Date.now() - 2 * DAY_MS).toISOString();
   const flowSince = new Date(Date.now() - (HOURLY_DAYS + 1) * DAY_MS).toISOString();
-  const [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic] = await Promise.all([
+  const [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic, purges] = await Promise.all([
     db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, reach_followers, reach_non_followers, collected_at').gte('snapshot_date', since),
     // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다. 시간 기록은 게시글마다 가장 최근 것 하나만.
     db.from('posts')
-      .select(`id, platform, title, url, format, published_at, gone_at,
+      .select(`id, platform, title, url, format, published_at, gone_at, reuploaded_as,
         post_daily(snapshot_date, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct, collected_at),
         post_hourly(captured_at, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct)`)
       .gte('published_at', postsSince)
@@ -113,8 +113,10 @@ async function load() {
     db.from('post_first_day').select('post_id, captured_at, views'),
     allRows(() => db.from('post_hourly').select('post_id, captured_at, views').gte('captured_at', flowSince).order('captured_at')),
     db.from('post_traffic_daily').select('post_id, snapshot_date, source, views').gte('snapshot_date', addDays(koreaToday(), -7)),
+    db.from('purge_log').select('purged_at, platform, post_id, gone_at, post_rows, daily_rows, hourly_rows, traffic_rows')
+      .order('purged_at', { ascending: false }).limit(20),
   ]);
-  const failed = [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic].find((r) => r.error);
+  const failed = [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic, purges].find((r) => r.error);
   if (failed) throw new Error(failed.error.message);
   state.data = {
     ds: buildDataset({
@@ -123,6 +125,7 @@ async function load() {
     }),
     runs: runs.data,
     tokens: tokens.data,
+    purges: purges.data,
   };
   state.loadedAt = Date.now();
 }
@@ -584,7 +587,18 @@ function renderPosts() {
           <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(whenKorean(p.goneAt))}부터 안 보임</div>
           <div class="title">${esc(p.title || '(제목 없음)')}</div>
           <div class="muted">마지막 기록 조회 ${fmt(p.views)}회</div>
+          ${p.purgeAt ? `<div class="muted purge-when">${esc(whenKorean(p.purgeAt))}에 기록을 지워요 (유튜브 정책)</div>` : ''}
         </button>`).join('')}
+    </details>` : '';
+  const purges = (state.data.purges ?? []).filter((r) => !selected || r.platform === selected);
+  const purgeHtml = purges.length ? `
+    <details class="card gone-list">
+      <summary>정책에 따라 지운 기록 ${purges.length}건</summary>
+      ${purges.map((r) => `
+        <div class="gone-item">
+          <div class="meta"><span class="dot ${r.platform}"></span>${esc(whenKorean(r.purged_at))} 지움 · ${esc(whenKorean(r.gone_at))}부터 안 보이던 ${esc(PLATFORM_NAME[r.platform])} 글(번호 ${r.post_id})</div>
+          <div class="muted">정보 ${r.post_rows}줄, 날짜별 ${r.daily_rows}줄, 시간별 ${r.hourly_rows}줄${r.traffic_rows ? `, 들어온 길 ${r.traffic_rows}줄` : ''}</div>
+        </div>`).join('')}
     </details>` : '';
   app.innerHTML = `
     <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} ${firstDayMode ? '게시 후 24시간 조회수 순' : '조회수 순'} · 누르면 자세히</div></div></header>
@@ -593,7 +607,7 @@ function renderPosts() {
     <div class="segmented" role="group" aria-label="정렬">${sortSeg}</div>
     ${hint}
     ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}
-    ${goneHtml}`;
+    ${goneHtml}${purgeHtml}`;
 }
 
 function multipleCardHtml(post, m) {
@@ -632,7 +646,7 @@ function twinLabel(post, twin) {
 function compareNote(post, twin) {
   const names = twinLabel(post, twin);
   return `<div class="legend"><span><i class="key k-${post.platform}"></i>${esc(names.own)}</span><span><i class="key k-compare"></i>${esc(names.twin)}</span></div>
-    <p class="note">제목이 같은 ${esc(names.twin)}과 게시 후 같은 시점끼리 나란히 보여 줘요. ${esc(PLATFORM_NAME[post.platform])}가 준 조회수 그대로예요.</p>`;
+    <p class="note">${esc(names.twin)}과 게시 후 같은 시점끼리 나란히 보여 줘요. ${esc(PLATFORM_NAME[post.platform])}가 준 조회수 그대로예요.</p>`;
 }
 
 // 게시 후 처음 7일의 시간별 누적 조회수. 시간 기록이 지워진(30일 지난) 글에는 보여 주지 않는다.
@@ -691,9 +705,11 @@ function hourlyCardHtml(post, twin) {
     <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>${esc(twinCurve.length ? names.own : '누적 조회수')}</th>${twinHead}</tr></thead><tbody>${rows}</tbody></table></details></div>`;
 }
 
-function goneCardHtml(post) {
+function goneCardHtml(post, info) {
+  const purge = info.purgeAt
+    ? `<p class="note purge-when">유튜브 정책상 삭제된 영상 기록은 30일까지만 둘 수 있어서, ${esc(whenKorean(info.purgeAt))}에 이 기록을 지워요. 3일 전에 알림으로도 알려 드려요.</p>` : '';
   return `<div class="card gone-note"><h2 class="section-title">${esc(PLATFORM_NAME[post.platform])}에서 더 이상 보이지 않아요</h2>
-    <p class="note">${esc(whenKorean(post.gone_at))} 수집부터 보이지 않았어요(삭제 또는 비공개). 이 화면의 숫자는 그 전까지 받은 기록이에요. 순위와 합계에서는 뺐고, 다시 보이면 자동으로 돌아와요.</p></div>`;
+    <p class="note">${esc(whenKorean(post.gone_at))} 수집부터 보이지 않았어요(삭제 또는 비공개). 이 화면의 숫자는 그 전까지 받은 기록이에요. 순위와 합계에서는 뺐고, 다시 보이면 자동으로 돌아와요.</p>${purge}</div>`;
 }
 
 function renderDetail(id) {
@@ -769,7 +785,7 @@ function renderDetail(id) {
       </div>
       ${post.gone_at ? '' : `<a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>`}
     </div>
-    ${post.gone_at ? goneCardHtml(post) : flowCardHtml(info)}
+    ${post.gone_at ? goneCardHtml(post, info) : flowCardHtml(info)}
     ${hourlyCardHtml(post, twin)}
     ${post.gone_at ? '' : multipleCardHtml(post, info.multiple)}
     <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;
