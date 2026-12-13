@@ -92,7 +92,9 @@ async function snapshot(now: number): Promise<Snapshot> {
   const [posts, runs, tokens, hourly, daily] = await Promise.all([
     db.from('posts')
       .select('id, platform, title, published_at, post_hourly(captured_at, views), post_daily(collected_at, views)')
-      .gte('published_at', new Date(now - 100 * DAY).toISOString()),
+      .gte('published_at', new Date(now - 100 * DAY).toISOString())
+      // 플랫폼에서 사라진(삭제·비공개) 글은 급상승 비교, 주간 요약, 첫 기록에서 뺀다.
+      .is('gone_at', null),
     db.from('collection_runs').select('id, platform, status, started_at, error')
       .gte('started_at', new Date(now - 4 * DAY).toISOString()).order('started_at', { ascending: false }).limit(500),
     db.from('token_status').select('platform, expires_at'),

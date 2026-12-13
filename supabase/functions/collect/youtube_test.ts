@@ -159,6 +159,45 @@ Deno.test('구글이 새 갱신 토큰을 주면 바꿔 저장한다', async () 
   }
 });
 
+Deno.test('허용된 채널이 연결할 때의 채널과 다르면 수집하지 않는다', async () => {
+  const m = mockFetch(routes({ 'www.googleapis.com/youtube/v3/channels': () => ({ items: [channel('UCbbbbbbbbbbbbbbbbbbbbbb')] }) }));
+  try {
+    const { ctx, saved } = makeCtx(storedToken());
+    await assertRejects(() => collectYouTube(ctx), Error, '연결할 때의 채널과 다름');
+    assertEquals(saved, []);
+    assert(!m.calls.some((c) => c.url.pathname.endsWith('/videos')));
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('채널 이름이 바뀌면 바뀐 이름을 기록에 남기고, 새 갱신 토큰을 덮어쓰지 않고 이름만 고친다', async () => {
+  const m = mockFetch(routes({
+    'oauth2.googleapis.com/token': () => ({ access_token: 'ACCESS-R', refresh_token: 'REFRESH-2', scope: READ_SCOPE, token_type: 'Bearer' }),
+  }));
+  try {
+    const { ctx, saved } = makeCtx(storedToken({ username: '예전 이름' }));
+    const snap = await collectYouTube(ctx);
+    assertEquals(snap.warnings, ['유튜브 채널 이름이 바뀜: 예전 이름 → 내 채널']);
+    assertEquals(saved.at(-1)?.username, '내 채널');
+    assertEquals(saved.at(-1)?.accessToken, 'REFRESH-2');
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('채널 이름이 그대로면 기록도 저장도 하지 않는다', async () => {
+  const m = mockFetch(routes());
+  try {
+    const { ctx, saved } = makeCtx(storedToken());
+    const snap = await collectYouTube(ctx);
+    assertEquals(snap.warnings, []);
+    assertEquals(saved, []);
+  } finally {
+    m.restore();
+  }
+});
+
 function deps() {
   const saved: StoredToken[] = [];
   const d: ConnectDeps = {

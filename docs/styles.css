@@ -183,3 +183,12 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .traffic li:last-child { border-bottom: 0; }
 .reach-split { margin-top: 10px; }
 .flow-label { margin: 0 0 4px; font-size: 20px; font-weight: 700; }
+
+/* 사라진(삭제·비공개) 글과 비교 선 */
+.s-compare { stroke: var(--text-2); stroke-dasharray: 5 4; }
+.f-compare { fill: var(--text-2); }
+.k-compare { background: var(--text-2); }
+.gone-list summary { cursor: pointer; font-weight: 600; }
+.gone-item { display: block; width: 100%; text-align: left; background: none; border: 0; border-top: 1px solid var(--line); padding: 10px 0; color: inherit; font: inherit; cursor: pointer; }
+.gone-item .title { font-weight: 600; margin: 2px 0; }
+.gone-item .muted { font-size: 13px; }

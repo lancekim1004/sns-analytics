@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=ddddbfb4bf';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=0fcb26e2b4';
 import {
-  addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
-} from './metrics.js?v=ddddbfb4bf';
-import { mountLineChart } from './chart.js?v=ddddbfb4bf';
+  addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, postRow, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf,
+} from './metrics.js?v=0fcb26e2b4';
+import { mountLineChart } from './chart.js?v=0fcb26e2b4';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -100,7 +100,7 @@ async function load() {
     db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, reach_followers, reach_non_followers, collected_at').gte('snapshot_date', since),
     // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다. 시간 기록은 게시글마다 가장 최근 것 하나만.
     db.from('posts')
-      .select(`id, platform, title, url, format, published_at,
+      .select(`id, platform, title, url, format, published_at, gone_at,
         post_daily(snapshot_date, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct, collected_at),
         post_hourly(captured_at, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct)`)
       .gte('published_at', postsSince)
@@ -572,13 +572,28 @@ function renderPosts() {
     ? '<p class="note hint">게시하고 24시간 무렵에 받은 조회수 그대로예요. 시간별 기록이 30일 뒤 지워져서 최근 30일 글만 있어요.</p>'
     : ranked.some((p) => !NO_MULTIPLE_PLATFORMS.includes(p.platform)) && ranked.every((p) => !p.multiple)
       ? `<p class="note hint">"평소의 몇 배" 표시는 같은 플랫폼 게시글이 ${MIN_PEERS + 1}개 이상 모이면 보여요.</p>` : '';
+  const gone = ds.gonePosts
+    .filter((p) => !selected || p.platform === selected)
+    .sort((a, b) => Date.parse(b.gone_at) - Date.parse(a.gone_at))
+    .map((p) => postRow(ds, p));
+  const goneHtml = gone.length ? `
+    <details class="card gone-list">
+      <summary>삭제되거나 비공개된 글 ${gone.length}개 <small class="muted">순위·합계에서 뺐어요</small></summary>
+      ${gone.map((p) => `
+        <button type="button" class="gone-item" data-post="${p.id}">
+          <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(whenKorean(p.goneAt))}부터 안 보임</div>
+          <div class="title">${esc(p.title || '(제목 없음)')}</div>
+          <div class="muted">마지막 기록 조회 ${fmt(p.views)}회</div>
+        </button>`).join('')}
+    </details>` : '';
   app.innerHTML = `
     <header class="top"><div><h1>게시글 순위</h1><div class="sub">${selected ? `${esc(scope)}게시글만` : '플랫폼 구분 없이'} ${firstDayMode ? '게시 후 24시간 조회수 순' : '조회수 순'} · 누르면 자세히</div></div></header>
     ${filterHtml(ds)}
     <div class="segmented" role="group" aria-label="기간">${seg}</div>
     <div class="segmented" role="group" aria-label="정렬">${sortSeg}</div>
     ${hint}
-    ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}`;
+    ${items || `<p class="center muted">최근 ${state.windowDays}일 안에 올린 ${esc(scope)}게시글이 없습니다.</p>`}
+    ${goneHtml}`;
 }
 
 function multipleCardHtml(post, m) {
@@ -604,11 +619,24 @@ async function loadHourly(postId) {
   const { data, error } = await db.from('post_hourly').select('captured_at, views')
     .eq('post_id', postId).order('captured_at').limit(1000);
   state.hourly.set(postId, error ? { error: error.message } : { rows: data });
-  if (state.detail === postId) render();
+  // 비교용 짝 글의 기록일 수도 있어서, 상세 화면이 열려 있으면 다시 그린다.
+  if (state.detail != null) render();
+}
+
+// 짝 글(같은 제목의 예전 글이나 다시 올린 글)을 비교 선으로 붙일 때의 이름.
+function twinLabel(post, twin) {
+  const unit = post.platform === 'youtube' ? '영상' : '글';
+  return { own: `이 ${unit}`, twin: twin.gone_at ? `이전 ${unit}(삭제됨)` : `다시 올린 ${unit}` };
+}
+
+function compareNote(post, twin) {
+  const names = twinLabel(post, twin);
+  return `<div class="legend"><span><i class="key k-${post.platform}"></i>${esc(names.own)}</span><span><i class="key k-compare"></i>${esc(names.twin)}</span></div>
+    <p class="note">제목이 같은 ${esc(names.twin)}과 게시 후 같은 시점끼리 나란히 보여 줘요. ${esc(PLATFORM_NAME[post.platform])}가 준 조회수 그대로예요.</p>`;
 }
 
 // 게시 후 처음 7일의 시간별 누적 조회수. 시간 기록이 지워진(30일 지난) 글에는 보여 주지 않는다.
-function hourlyCardHtml(post) {
+function hourlyCardHtml(post, twin) {
   const age = Date.now() - Date.parse(post.published_at);
   if (age > HOURLY_KEEP_DAYS * DAY_MS) return '';
   const firstDay = post.firstDay
@@ -616,11 +644,14 @@ function hourlyCardHtml(post) {
   const head = `<h2 class="section-title">시간별 상승 <small class="muted">게시 후 ${HOURLY_DAYS}일 동안 1시간마다</small></h2>${firstDay}`;
   const cached = state.hourly.get(post.id);
   if (!cached) loadHourly(post.id);
+  const twinCached = twin ? state.hourly.get(twin.id) : null;
+  if (twin && !twinCached) loadHourly(twin.id);
   if (!cached || cached.loading) return `<div class="card">${head}<p class="note">불러오는 중…</p></div>`;
   if (cached.error) return `<div class="card">${head}<p class="note">불러오지 못했어요: ${esc(cached.error)}</p></div>`;
 
   const curve = hourlyCurve(post, cached.rows);
-  if (curve.length < 2) {
+  const twinCurve = twinCached?.rows ? hourlyCurve(twin, twinCached.rows) : [];
+  if (curve.length < 2 && twinCurve.length < 2) {
     const note = curve.length === 0 && age > HOURLY_DAYS * DAY_MS
       ? '이 글은 1시간 수집을 시작하기 전에 7일이 지나서 시간별 기록이 없어요.'
       : `시간별 곡선은 다음 수집부터 보여요. 1시간마다 기록이 하나씩 쌓여요.${curve.length ? ` 지금은 게시 후 ${hourLabel(curve[0].hour)}째 기록 하나뿐이에요.` : ''}`;
@@ -629,60 +660,90 @@ function hourlyCardHtml(post) {
   const rebound = findRebound(curve.map((p) => ({ t: p.hour, views: p.views, at: p.at })), FLOW.STALL_HOURS, FLOW.REBOUND_HOURS);
   const reboundNote = rebound ? `<p class="note">멈췄다가 다시 오른 때: <b>${esc(reboundText(rebound, 'hour'))}</b></p>` : '';
   const byHour = new Map(curve.map((p) => [String(p.hour), p]));
-  const first = curve[0].hour;
-  const keys = Array.from({ length: curve.at(-1).hour - first + 1 }, (_, i) => String(first + i));
+  const twinByHour = new Map(twinCurve.map((p) => [String(p.hour), p]));
+  const hours = [...curve, ...twinCurve].map((p) => p.hour);
+  const first = Math.min(...hours);
+  const keys = Array.from({ length: Math.max(...hours) - first + 1 }, (_, i) => String(first + i));
+  const names = twinCurve.length ? twinLabel(post, twin) : { own: '조회수' };
+  const series = [{ name: names.own, cls: post.platform, values: keys.map((k) => byHour.get(k)?.views ?? null) }];
+  if (twinCurve.length) series.push({ name: names.twin, cls: 'compare', values: keys.map((k) => twinByHour.get(k)?.views ?? null) });
   pendingCharts.push({
     slot: 'hourly',
     spec: {
       title: '게시 후 시간별 누적 조회수',
       keys,
-      series: [{ name: '조회수', cls: post.platform, values: keys.map((k) => byHour.get(k)?.views ?? null) }],
+      series,
       axisLabel: (k) => hourLabel(Number(k)),
       readoutLabel: (k) => `게시 후 ${hourLabel(Number(k))}째${byHour.get(k) ? ` (${whenKorean(byHour.get(k).at)})` : ''}`,
       fmt,
       zeroBased: true,
     },
   });
-  const rows = [...curve].reverse().map((p) => `<tr><td>${esc(hourLabel(p.hour))}째 (${esc(whenKorean(p.at))})</td><td class="num">${fmt(p.views)}</td></tr>`).join('');
-  return `<div class="card">${head}${reboundNote}<div class="chart" data-chart="hourly"></div>
-    <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>누적 조회수</th></tr></thead><tbody>${rows}</tbody></table></details></div>`;
+  const shownHours = [...new Set(hours)].sort((a, b) => b - a);
+  const twinHead = twinCurve.length ? `<th>${esc(names.twin)}</th>` : '';
+  const rows = shownHours.map((h) => {
+    const own = byHour.get(String(h));
+    const label = own ? `${hourLabel(h)}째 (${whenKorean(own.at)})` : `${hourLabel(h)}째`;
+    const twinCell = twinCurve.length ? `<td class="num">${fmt(twinByHour.get(String(h))?.views ?? null)}</td>` : '';
+    return `<tr><td>${esc(label)}</td><td class="num">${fmt(own?.views ?? null)}</td>${twinCell}</tr>`;
+  }).join('');
+  return `<div class="card">${head}${twinCurve.length ? compareNote(post, twin) : ''}${reboundNote}<div class="chart" data-chart="hourly"></div>
+    <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>${esc(twinCurve.length ? names.own : '누적 조회수')}</th>${twinHead}</tr></thead><tbody>${rows}</tbody></table></details></div>`;
+}
+
+function goneCardHtml(post) {
+  return `<div class="card gone-note"><h2 class="section-title">${esc(PLATFORM_NAME[post.platform])}에서 더 이상 보이지 않아요</h2>
+    <p class="note">${esc(whenKorean(post.gone_at))} 수집부터 보이지 않았어요(삭제 또는 비공개). 이 화면의 숫자는 그 전까지 받은 기록이에요. 순위와 합계에서는 뺐고, 다시 보이면 자동으로 돌아와요.</p></div>`;
 }
 
 function renderDetail(id) {
   const { ds } = state.data;
-  const post = ds.posts.find((p) => p.id === id);
+  const post = ds.posts.find((p) => p.id === id) ?? ds.gonePosts.find((p) => p.id === id);
   if (!post) {
     state.detail = null;
     renderPosts();
     return;
   }
-  const info = rankPosts(ds, 10_000).find((p) => p.id === id);
+  const info = postRow(ds, post);
+  const twin = twinOf(ds, post);
   const curve = growthCurve(post);
   const known = curve.filter((p) => p.views != null);
+  const twinKnown = twin ? growthCurve(twin).filter((p) => p.views != null) : [];
 
   let growth;
-  if (known.length < 2) {
+  if (known.length < 2 && twinKnown.length < 2) {
     growth = `<p class="note">성장 곡선은 며칠 뒤부터 보여요. 매일 아침 기록이 하나씩 쌓여요.${known.length ? ` 지금은 ${known[0].age === 0 ? '게시한 날' : `게시 후 ${known[0].age}일째`} 기록 하나뿐이에요.` : ''}</p>`;
   } else {
-    const first = known[0].age;
-    const last = known.at(-1).age;
+    const ages = [...known, ...twinKnown].map((p) => p.age);
+    const first = Math.min(...ages);
+    const last = Math.max(...ages);
     const keys = Array.from({ length: last - first + 1 }, (_, i) => String(first + i));
     const byAge = new Map(curve.map((p) => [String(p.age), p]));
+    const twinByAge = new Map(twinKnown.map((p) => [String(p.age), p]));
+    const names = twinKnown.length ? twinLabel(post, twin) : { own: '조회수' };
+    const series = [{ name: names.own, cls: post.platform, values: keys.map((k) => byAge.get(k)?.views ?? null) }];
+    if (twinKnown.length) series.push({ name: names.twin, cls: 'compare', values: keys.map((k) => twinByAge.get(k)?.views ?? null) });
     pendingCharts.push({
       slot: 'growth',
       spec: {
         title: '게시 후 날짜별 누적 조회수',
         keys,
-        series: [{ name: '조회수', cls: post.platform, values: keys.map((k) => byAge.get(k)?.views ?? null) }],
+        series,
         axisLabel: (k) => (k === '0' ? '게시일' : `${k}일째`),
         readoutLabel: (k) => `게시 후 ${k}일째${byAge.get(k) ? ` (${shortDate(byAge.get(k).date)})` : ''}`,
         fmt,
         zeroBased: true,
       },
     });
-    const rows = [...known].reverse().map((p) => `<tr><td>${p.age}일째 (${esc(shortDate(p.date))})</td><td class="num">${fmt(p.views)}</td></tr>`).join('');
-    growth = `<div class="chart" data-chart="growth"></div>
-      <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>누적 조회수</th></tr></thead><tbody>${rows}</tbody></table></details>`;
+    const twinCol = twinKnown.length > 0;
+    const rows = [...new Set(ages)].sort((a, b) => b - a).map((age) => {
+      const own = byAge.get(String(age));
+      const label = own?.views != null ? `${age}일째 (${shortDate(own.date)})` : `${age}일째`;
+      const twinCell = twinCol ? `<td class="num">${fmt(twinByAge.get(String(age))?.views ?? null)}</td>` : '';
+      return `<tr><td>${esc(label)}</td><td class="num">${fmt(own?.views ?? null)}</td>${twinCell}</tr>`;
+    }).join('');
+    growth = `${twinCol ? compareNote(post, twin) : ''}<div class="chart" data-chart="growth"></div>
+      <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>${esc(twinCol ? names.own : '누적 조회수')}</th>${twinCol ? `<th>${esc(names.twin)}</th>` : ''}</tr></thead><tbody>${rows}</tbody></table></details>`;
   }
 
   const stat = (label, value, extra = '') => `<div class="stat"><small class="muted">${label}</small><b>${fmt(value)}</b>${extra}</div>`;
@@ -706,11 +767,11 @@ function renderDetail(id) {
         ${info.follows == null ? '' : stat('이 글로 팔로우', info.follows)}
         ${info.profileVisits == null ? '' : stat('프로필 방문', info.profileVisits)}
       </div>
-      <a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>
+      ${post.gone_at ? '' : `<a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>`}
     </div>
-    ${flowCardHtml(info)}
-    ${hourlyCardHtml(post)}
-    ${multipleCardHtml(post, info.multiple)}
+    ${post.gone_at ? goneCardHtml(post) : flowCardHtml(info)}
+    ${hourlyCardHtml(post, twin)}
+    ${post.gone_at ? '' : multipleCardHtml(post, info.multiple)}
     <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;
 }
 

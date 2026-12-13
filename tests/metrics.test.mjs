@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, dailyViews, findRebound, growthCurve, hourlyCurve, postMultiple, postSignal, rankPosts, sortByFirstDay, summarize, trendSeries } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, cumulativeViews, dailyViews, findRebound, growthCurve, hourlyCurve, postMultiple, postRow, postSignal, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -349,4 +349,24 @@ test('하루 수집에만 있는 값은 더 최근 시간 기록이 비어 있�
   assert.equal(p.views, 120);
   assert.equal(p.avgWatchMs, 184000);
   assert.equal(p.avgViewPct, 12.3);
+});
+
+test('사라진 글은 순위·합계에서 빠지고, 상세 수치와 같은 제목의 짝은 그대로 찾는다', () => {
+  const daily = (views) => [{ snapshot_date: '2026-12-19', views, collected_at: '2026-12-18T21:00:00Z' }];
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [
+      { id: 1, platform: 'youtube', title: 'Playlist  퇴근길 ', url: 'u1', format: 'video', published_at: '2026-12-11T16:00:00Z', gone_at: '2026-12-13T06:29:00Z', post_daily: daily(138), post_hourly: [] },
+      { id: 2, platform: 'youtube', title: 'Playlist 퇴근길', url: 'u2', format: 'video', published_at: '2026-12-18T10:00:00Z', gone_at: null, post_daily: daily(20), post_hourly: [] },
+      { id: 3, platform: 'youtube', title: '다른 영상', url: 'u3', format: 'video', published_at: '2026-12-17T10:00:00Z', post_daily: daily(5), post_hourly: [] },
+    ],
+  });
+  assert.deepEqual(rankPosts(ds, 30, NOW).map((p) => p.id), [2, 3]);
+  assert.equal(cumulativeViews(ds, ['youtube']), 25);
+  const gone = ds.gonePosts[0];
+  assert.equal(postRow(ds, gone, NOW).views, 138);
+  assert.equal(postRow(ds, gone, NOW).goneAt, '2026-12-13T06:29:00Z');
+  assert.equal(twinOf(ds, gone).id, 2);
+  assert.equal(twinOf(ds, ds.posts.find((p) => p.id === 2)).id, 1);
+  assert.equal(twinOf(ds, ds.posts.find((p) => p.id === 3)), null);
 });

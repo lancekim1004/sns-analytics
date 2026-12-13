@@ -161,7 +161,7 @@ export async function connectYouTube(url: URL, deps: ConnectDeps): Promise<Respo
 }
 
 // 저장된 갱신 토큰으로 접근 토큰을 받는다. 구글이 새 갱신 토큰을 주면 바꿔 저장한다.
-async function accessToken(ctx: CollectorContext, stored: StoredToken): Promise<{ bearer: string; scopes: string[] }> {
+async function accessToken(ctx: CollectorContext, stored: StoredToken): Promise<{ bearer: string; scopes: string[]; token: StoredToken }> {
   const client = clientOf(ctx.secret);
   const body = await tokenCall({
     grant_type: 'refresh_token',
@@ -171,15 +171,27 @@ async function accessToken(ctx: CollectorContext, stored: StoredToken): Promise<
   }, DISCONNECTED);
   const scopes = checkScopes(body.scope);
   const rotated = body.refresh_token && body.refresh_token !== stored.accessToken;
-  if (rotated || scopes.join() !== stored.scopes.join()) {
-    await saveWithRetry(ctx, {
-      ...stored,
-      accessToken: body.refresh_token ?? stored.accessToken,
-      scopes,
-      refreshedAt: rotated ? new Date().toISOString() : stored.refreshedAt,
-    });
+  if (!rotated && scopes.join() === stored.scopes.join()) return { bearer: body.access_token, scopes, token: stored };
+  const token = {
+    ...stored,
+    accessToken: body.refresh_token ?? stored.accessToken,
+    scopes,
+    refreshedAt: rotated ? new Date().toISOString() : stored.refreshedAt,
+  };
+  await saveWithRetry(ctx, token);
+  return { bearer: body.access_token, scopes, token };
+}
+
+// 연결한 채널이 그대로인지 매번 ID 로 확인한다. 이름이 바뀌었으면 기록에 남기고 저장된 이름을 고친다
+// (브랜드 계정의 다른 관리자가 채널 이름을 바꾼 일이 있어서, 바뀐 때를 알 수 있게).
+async function checkChannel(ctx: CollectorContext, token: StoredToken, ch: { id: string; snippet?: { title?: string } }, warnings: string[]) {
+  if (ch.id !== token.userId) {
+    throw new Error(`허용된 채널(${ch.snippet?.title ?? ch.id})이 연결할 때의 채널과 다름: 연결 주소를 다시 열어 수집할 채널로 허용해 주세요`);
   }
-  return { bearer: body.access_token, scopes };
+  const title = ch.snippet?.title ?? null;
+  if (title === token.username) return;
+  warnings.push(`유튜브 채널 이름이 바뀜: ${token.username ?? '(없음)'} → ${title ?? '(없음)'}`);
+  await saveWithRetry(ctx, { ...token, username: title });
 }
 
 // 분석 보고서 한 장. 응답의 열 이름으로 줄을 객체로 바꾼다.
@@ -283,8 +295,9 @@ export const collectYouTube: Collector = async (ctx) => {
   const warnings: string[] = [];
   const stored = await ctx.loadToken();
   if (!stored) throw new Error(NOT_CONNECTED);
-  const { bearer, scopes } = await accessToken(ctx, stored);
+  const { bearer, scopes, token } = await accessToken(ctx, stored);
   const ch = await myChannel(bearer);
+  await checkChannel(ctx, token, ch, warnings);
 
   const ids = await recentVideoIds(ch.contentDetails.relatedPlaylists.uploads, SCOPE_DAYS[ctx.scope], bearer, warnings);
   const posts: PostSnapshot[] = [];

@@ -52,6 +52,7 @@ function latestSnapshot(post, onOrBefore = '9999-12-31') {
 // firstDayRows 는 게시 후 24시간 무렵에 받은 조회수(post_first_day 보기, 최근 30일 글만).
 // recentHourlyRows 는 최근 며칠의 시간 기록 [{ post_id, captured_at, views }](흐름 판단용),
 // trafficRows 는 유튜브 유입 경로 [{ post_id, snapshot_date, source, views }](게시글마다 가장 최근 날짜만 쓴다).
+// 플랫폼에서 사라진(삭제·비공개, gone_at 있음) 글은 gonePosts 로 따로 둔다. posts 로 하는 순위·합계·비교에서 빠진다.
 export function buildDataset({ accountRows, postRows, accountHourlyRows = [], firstDayRows = [], recentHourlyRows = [], trafficRows = [] }) {
   const accounts = new Map(accountRows.map((r) => [`${r.platform}|${r.snapshot_date}`, r]));
   const firstDay = new Map(firstDayRows.map((r) => [r.post_id, { views: r.views, at: r.captured_at }]));
@@ -65,7 +66,7 @@ export function buildDataset({ accountRows, postRows, accountHourlyRows = [], fi
         .sort((a, b) => b.views - a.views),
     });
   }
-  const posts = postRows.map((p) => ({
+  const all = postRows.map((p) => ({
     ...p,
     daily: new Map((p.post_daily ?? []).map((d) => [d.snapshot_date, d])),
     latestHourly: p.post_hourly?.[0] ?? null,
@@ -73,13 +74,15 @@ export function buildDataset({ accountRows, postRows, accountHourlyRows = [], fi
     recentHourly: hourlyByPost.get(p.id) ?? [],
     traffic: trafficByPost.get(p.id) ?? null,
   }));
+  const posts = all.filter((p) => !p.gone_at);
+  const gonePosts = all.filter((p) => p.gone_at);
   const dates = [...new Set(accountRows.map((r) => r.snapshot_date))].sort();
   const latestAccountHourly = new Map();
   for (const r of accountHourlyRows) {
     const seen = latestAccountHourly.get(r.platform);
     if (!seen || r.captured_at > seen.captured_at) latestAccountHourly.set(r.platform, r);
   }
-  return { accounts, posts, dates, latestAccountHourly };
+  return { accounts, posts, gonePosts, dates, latestAccountHourly };
 }
 
 // 지금 보여 줄 게시글 수치: 마지막 하루 기록과 마지막 시간 기록 중 더 최근 것.
@@ -254,45 +257,60 @@ export function collectionHealth(runs, now = Date.now()) {
   });
 }
 
-// 통합 게시글 순위: 최근 windowDays 일 안에 올린 게시글을 최신 조회수 순으로.
+// 게시글 한 개의 화면용 수치. 순위와 상세 화면이 같이 쓴다.
+export function postRow(ds, p, now = Date.now()) {
+  const latestDate = [...p.daily.keys()].sort().at(-1);
+  const latest = latestDate ? p.daily.get(latestDate) : null;
+  const prev = latestDate ? p.daily.get(addDays(latestDate, -1)) : null;
+  const cur = currentPostValues(p);
+  return {
+    id: p.id,
+    platform: p.platform,
+    title: p.title,
+    url: p.url,
+    format: p.format,
+    publishedAt: p.published_at,
+    goneAt: p.gone_at ?? null,
+    views: cur.views,
+    likes: cur.likes,
+    comments: cur.comments,
+    shares: cur.shares,
+    saves: cur.saves,
+    reach: cur.reach,
+    avgWatchMs: cur.avgWatchMs,
+    follows: cur.follows,
+    profileVisits: cur.profileVisits,
+    skipRate: cur.skipRate,
+    avgViewPct: cur.avgViewPct,
+    traffic: p.traffic,
+    signal: postSignal(p, p.recentHourly, now),
+    updatedAt: cur.at,
+    firstDay: p.firstDay,
+    // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
+    viewsChange: change(latest?.views ?? null, prev?.views ?? null),
+    multiple: p.gone_at ? null : postMultiple(ds, p),
+  };
+}
+
+// 통합 게시글 순위: 최근 windowDays 일 안에 올린 게시글을 최신 조회수 순으로. 사라진 글은 빠진다.
 export function rankPosts(ds, windowDays, now = Date.now()) {
   const since = now - windowDays * DAY_MS;
-  const now0 = now;
   return ds.posts
     .filter((p) => Date.parse(p.published_at) >= since)
-    .map((p) => {
-      const latestDate = [...p.daily.keys()].sort().at(-1);
-      const latest = latestDate ? p.daily.get(latestDate) : null;
-      const prev = latestDate ? p.daily.get(addDays(latestDate, -1)) : null;
-      const now = currentPostValues(p);
-      return {
-        id: p.id,
-        platform: p.platform,
-        title: p.title,
-        url: p.url,
-        format: p.format,
-        publishedAt: p.published_at,
-        views: now.views,
-        likes: now.likes,
-        comments: now.comments,
-        shares: now.shares,
-        saves: now.saves,
-        reach: now.reach,
-        avgWatchMs: now.avgWatchMs,
-        follows: now.follows,
-        profileVisits: now.profileVisits,
-        skipRate: now.skipRate,
-        avgViewPct: now.avgViewPct,
-        traffic: p.traffic,
-        signal: postSignal(p, p.recentHourly, now0),
-        updatedAt: now.at,
-        firstDay: p.firstDay,
-        // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
-        viewsChange: change(latest?.views ?? null, prev?.views ?? null),
-        multiple: postMultiple(ds, p),
-      };
-    })
+    .map((p) => postRow(ds, p, now))
     .sort((a, b) => (b.views ?? -1) - (a.views ?? -1) || Date.parse(b.publishedAt) - Date.parse(a.publishedAt));
+}
+
+// 같은 플랫폼에서 제목이 같은 짝: 사라진 글이면 다시 올린 글, 살아 있는 글이면 사라진 예전 글. 여럿이면 가장 최근 것.
+// 다시 올린 영상과 예전 영상을 게시 후 같은 시점끼리 나란히 보여 줄 때 쓴다(계산하지 않은 조회수 그대로).
+const titleKey = (t) => (t ?? '').replace(/\s+/g, ' ').trim();
+export function twinOf(ds, post) {
+  const key = titleKey(post.title);
+  if (!key) return null;
+  const pool = post.gone_at ? ds.posts : ds.gonePosts;
+  return pool
+    .filter((q) => q.platform === post.platform && q.id !== post.id && titleKey(q.title) === key)
+    .sort((a, b) => Date.parse(b.published_at) - Date.parse(a.published_at))[0] ?? null;
 }
 
 // 게시 후 24시간 조회수 순. 그 기록이 없는 글(아직 24시간 전이거나 30일 지나 지워진 글)은 뒤에 최신순으로.

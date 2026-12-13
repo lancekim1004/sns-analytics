@@ -16,6 +16,19 @@ function reachColumns(r: ReachSplit | null | undefined) {
   };
 }
 
+// 수집 범위 안에 있어야 할 글이 이번에 보이지 않으면 사라진(삭제·비공개) 때를 적는다.
+// 경고가 있는 수집은 목록이 덜 왔을 수 있어서 건너뛴다. 범위 끝에 걸린 글은 1시간 여유를 두고 뺀다.
+// 다시 보인 글은 아래 posts 저장에서 gone_at 을 비운다.
+async function markGone(db: SupabaseClient, platform: Platform, scope: Scope, collectedAt: string, snap: Snapshot) {
+  if (snap.warnings.length) return;
+  const since = new Date(Date.parse(collectedAt) - SCOPE_DAYS[scope] * 86_400_000 + 3_600_000).toISOString();
+  let query = db.from('posts').update({ gone_at: collectedAt })
+    .eq('platform', platform).is('gone_at', null).gte('published_at', since);
+  const seen = snap.posts.map((p) => `"${p.externalId.replaceAll('"', '')}"`);
+  if (seen.length) query = query.not('external_id', 'in', `(${seen.join(',')})`);
+  check(await query, 'posts 사라짐 표시');
+}
+
 // 하루 기록(account_daily, post_daily)은 매일 아침 전체 수집(full)에서만 쓴다.
 //   같은 날 다시 실행하면 그날 줄을 최신 값으로 덮어쓴다(날짜+대상이 고유 키).
 // 시간 기록(account_hourly, post_hourly)은 모든 실행에서 수집 시각으로 한 줄씩 더한다.
@@ -60,6 +73,7 @@ export async function saveSnapshot(
     }),
     'account_hourly',
   );
+  await markGone(db, platform, scope, collectedAt, snap);
   if (snap.posts.length === 0) return;
 
   const saved = check(
@@ -71,6 +85,7 @@ export async function saveSnapshot(
         url: p.url,
         published_at: p.publishedAt,
         format: p.format,
+        gone_at: null,
       })),
       { onConflict: 'platform,external_id' },
     ).select('id, external_id'),
