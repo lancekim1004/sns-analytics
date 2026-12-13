@@ -349,3 +349,65 @@ Deno.test('저장·도달 값을 거절당해도 조회수와 공유는 다시 �
     assert(snap.warnings.some((w) => w.startsWith('reel 게시글의 저장·도달 값을 받지 못함')));
   } finally { m.restore(); }
 });
+
+Deno.test('매일 아침 수집은 전날 계정 도달을 팔로워·비팔로워로 나눠 받고, 지난 줄도 고친다', async () => {
+  const m = mockFetch(routes({
+    '/1784/insights': (u) => {
+      const since = Number(u.searchParams.get('since'));
+      if (u.searchParams.get('metric') === 'reach') {
+        assertEquals([u.searchParams.get('breakdown'), u.searchParams.get('metric_type')], ['follow_type', 'total_value']);
+        return { data: [{ name: 'reach', period: 'day', total_value: { value: 0, breakdowns: [{ dimension_keys: ['follow_type'], results: [
+          { dimension_values: ['FOLLOWER'], value: since % 7 },
+          { dimension_values: ['NON_FOLLOWER'], value: since % 100 },
+        ] }] } }] };
+      }
+      return { data: [{ name: 'views', period: 'day', total_value: { value: 5 } }] };
+    },
+  }));
+  const { ctx } = makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' });
+  try {
+    const snap = await collectInstagram(ctx);
+    const at = (d: string) => Date.parse(`${d}T00:00:00+09:00`) / 1000;
+    const split = (d: string) => ({ followers: at(d) % 7, nonFollowers: at(d) % 100 });
+    assertEquals(snap.account.reach, split('2026-12-12'));
+    assertEquals(snap.viewsDayCorrections, [
+      { date: '2026-12-12', viewsDay: 5, reach: split('2026-12-11') },
+      { date: '2026-12-11', viewsDay: 5, reach: split('2026-12-10') },
+    ]);
+  } finally { m.restore(); }
+});
+
+Deno.test('계정 도달 나누기가 거절돼도 하루 조회수는 받고 이유를 남긴다', async () => {
+  const m = mockFetch(routes({
+    '/1784/insights': (u) => (u.searchParams.get('metric') === 'reach'
+      ? { error: { message: 'breakdown not supported', code: 100 } }
+      : { data: [{ name: 'views', period: 'day', total_value: { value: 5 } }] }),
+  }));
+  const { ctx } = makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' });
+  try {
+    const snap = await collectInstagram(ctx);
+    assertEquals([snap.account.viewsDay, snap.account.reach], [5, null]);
+    assertEquals(snap.warnings.filter((w) => w.startsWith('계정 도달(팔로워·비팔로워)을 받지 못함')).length, 1);
+  } finally { m.restore(); }
+});
+
+Deno.test('피드 글은 팔로우·프로필 방문을, 릴스는 넘김 비율을 받고, 거절되면 그 값만 빼고 다시 받는다', async () => {
+  const feed = { views: 50, shares: 1, reach: 40, saved: 2, follows: 3, profile_visits: 7 };
+  const m = mockFetch(routes({
+    '/m1/insights': (u) => {
+      const asked = u.searchParams.get('metric')!.split(',');
+      if (asked.includes('reels_skip_rate')) return { error: { message: 'skip rate unavailable', code: 100 } };
+      const all: Record<string, number> = { views: 900, shares: 4, reach: 700, saved: 12, ig_reels_avg_watch_time: 4200 };
+      return { data: asked.map((name) => ({ name, values: [{ value: all[name] }] })) };
+    },
+    '/m2/insights': (u) => ({ data: u.searchParams.get('metric')!.split(',').map((name) => ({ name, values: [{ value: feed[name as keyof typeof feed] }] })) }),
+  }));
+  const { ctx } = makeCtx({ ...APP, INSTAGRAM_TOKEN: 'SEED' });
+  try {
+    const snap = await collectInstagram(ctx);
+    const [reel, album] = snap.posts;
+    assertEquals([reel.reach, reel.avgWatchMs, reel.skipRate], [700, 4200, null]);
+    assertEquals([album.follows, album.profileVisits, album.reach], [3, 7, 40]);
+    assert(snap.warnings.some((w) => w.startsWith('reel 게시글의 넘김 비율 값을 받지 못함')));
+  } finally { m.restore(); }
+});

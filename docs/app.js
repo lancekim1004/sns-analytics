@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=a36481caba';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=ddddbfb4bf';
 import {
-  addDays, buildDataset, collectionHealth, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
-} from './metrics.js?v=a36481caba';
-import { mountLineChart } from './chart.js?v=a36481caba';
+  addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, rankPosts, sortByFirstDay, summarize, trendSeries,
+} from './metrics.js?v=ddddbfb4bf';
+import { mountLineChart } from './chart.js?v=ddddbfb4bf';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -21,6 +21,15 @@ const TRACK_DAYS = 90;
 const HOURLY_DAYS = 7;
 const HOURLY_KEEP_DAYS = 30;
 const DAY_MS = 86_400_000;
+// 유튜브 분석 유입 경로(insightTrafficSourceType) 이름 - developers.google.com/youtube/analytics/dimensions
+const TRAFFIC_NAME = {
+  RELATED_VIDEO: '추천 영상', SUBSCRIBER: '탐색(홈·구독 피드)', YT_SEARCH: '유튜브 검색', SHORTS: '쇼츠 피드',
+  EXT_URL: '외부 사이트', NO_LINK_OTHER: '직접·알 수 없음', NOTIFICATION: '알림', PLAYLIST: '재생목록',
+  YT_CHANNEL: '채널 페이지', YT_OTHER_PAGE: '유튜브 기타 화면', HASHTAGS: '해시태그', END_SCREEN: '최종 화면',
+  ADVERTISING: '광고', NO_LINK_EMBEDDED: '다른 사이트에 넣은 영상', SHORTS_CONTENT_LINKS: '쇼츠 관련 링크',
+  SOUND_PAGE: '쇼츠 사운드', VIDEO_REMIXES: '리믹스', END_SCREEN_ELEMENT: '최종 화면', ANNOTATION: '특수효과',
+  CAMPAIGN_CARD: '캠페인 카드', LIVE_REDIRECT: '라이브 전환', PRODUCT_PAGE: '상품 페이지', PROMOTED: '유튜브 홍보', WATCH_WITH: '함께 보기',
+};
 
 // platform: null이면 전체, 아니면 그 플랫폼만 (홈, 게시글, 추이가 같이 씀). detail: 열어 본 게시글 id.
 // sort: 게시글 순위 기준 'views'(지금 조회수) | 'firstDay'(게시 후 24시간 조회수).
@@ -70,18 +79,30 @@ function deltaHtml(change, before, unit = '') {
 }
 
 // ---------- 데이터 ----------
+// 한 번에 1,000줄까지만 오므로 나눠 받는다.
+async function allRows(query) {
+  const data = [];
+  for (let from = 0; ; from += 1000) {
+    const page = await query().range(from, from + 999);
+    if (page.error) return page;
+    data.push(...page.data);
+    if (page.data.length < 1000) return { data, error: null };
+  }
+}
+
 async function load() {
   // 주별 추이 12주 + 지난주 비교 여유
   const since = addDays(koreaToday(), -98);
   const postsSince = new Date(Date.now() - (TRACK_DAYS + 16) * 86_400_000).toISOString();
   const hourlySince = new Date(Date.now() - 2 * DAY_MS).toISOString();
-  const [accounts, posts, runs, tokens, accountHourly, firstDay] = await Promise.all([
-    db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, collected_at').gte('snapshot_date', since),
+  const flowSince = new Date(Date.now() - (HOURLY_DAYS + 1) * DAY_MS).toISOString();
+  const [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic] = await Promise.all([
+    db.from('account_daily').select('platform, snapshot_date, followers, total_views, views_day, reach_followers, reach_non_followers, collected_at').gte('snapshot_date', since),
     // 성장 곡선과 평소 대비 배율에 게시 후 전체 기록이 필요하다. 시간 기록은 게시글마다 가장 최근 것 하나만.
     db.from('posts')
       .select(`id, platform, title, url, format, published_at,
-        post_daily(snapshot_date, views, likes, comments, shares, saves, reach, avg_watch_ms, collected_at),
-        post_hourly(captured_at, views, likes, comments, shares, saves, reach, avg_watch_ms)`)
+        post_daily(snapshot_date, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct, collected_at),
+        post_hourly(captured_at, views, likes, comments, shares, saves, reach, avg_watch_ms, follows, profile_visits, skip_rate, avg_view_pct)`)
       .gte('published_at', postsSince)
       .order('captured_at', { referencedTable: 'post_hourly', ascending: false })
       .limit(1, { referencedTable: 'post_hourly' }),
@@ -90,11 +111,16 @@ async function load() {
     db.from('account_hourly').select('platform, captured_at, followers').gte('captured_at', hourlySince)
       .order('captured_at', { ascending: false }).limit(100),
     db.from('post_first_day').select('post_id, captured_at, views'),
+    allRows(() => db.from('post_hourly').select('post_id, captured_at, views').gte('captured_at', flowSince).order('captured_at')),
+    db.from('post_traffic_daily').select('post_id, snapshot_date, source, views').gte('snapshot_date', addDays(koreaToday(), -7)),
   ]);
-  const failed = [accounts, posts, runs, tokens, accountHourly, firstDay].find((r) => r.error);
+  const failed = [accounts, posts, runs, tokens, accountHourly, firstDay, recentHourly, traffic].find((r) => r.error);
   if (failed) throw new Error(failed.error.message);
   state.data = {
-    ds: buildDataset({ accountRows: accounts.data, postRows: posts.data, accountHourlyRows: accountHourly.data, firstDayRows: firstDay.data }),
+    ds: buildDataset({
+      accountRows: accounts.data, postRows: posts.data, accountHourlyRows: accountHourly.data, firstDayRows: firstDay.data,
+      recentHourlyRows: recentHourly.data, trafficRows: traffic.data,
+    }),
     runs: runs.data,
     tokens: tokens.data,
   };
@@ -430,11 +456,70 @@ function renderHome() {
     ${filterHtml(ds)}
     ${tiles}
     ${statusLineHtml(s)}
-    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul></div>
+    <div class="card"><h2 class="section-title">플랫폼별</h2><ul class="platforms">${platformRows}</ul>${reachSplitHtml(ds, selected)}</div>
     ${foot}`;
 }
 
+// 인스타그램 계정 도달을 팔로워·비팔로워로 나눈 값(가장 최근 하루). 인스타는 게시글 단위로는 나눠 주지 않는다.
+function reachSplitHtml(ds, selected) {
+  if (selected && selected !== 'instagram') return '';
+  const date = [...ds.dates].reverse().find((d) => ds.accounts.get(`instagram|${d}`)?.reach_non_followers != null);
+  if (!date) return '';
+  const r = ds.accounts.get(`instagram|${date}`);
+  return `<p class="note reach-split">인스타그램 ${esc(shortDate(addDays(date, -1)))} 하루 도달: 팔로워 <b class="num">${fmt(r.reach_followers)}</b>명 · 비팔로워 <b class="num">${fmt(r.reach_non_followers)}</b>명</p>`;
+}
+
 // ---------- 게시글 ----------
+// ---------- 흐름 ----------
+const FLOW_LABEL = { early: '아직 판단하기 일러요', spreading: '계속 퍼지는 중', rebound: '멈췄다가 다시 오르는 중', unknown: '기록이 더 쌓이면 판단해요' };
+const flowLabel = (sig) => (sig.state === 'stalled' ? (sig.ageHours <= HOURLY_DAYS * 24 ? '초기 노출에서 멈춤' : '지금은 멈춤') : FLOW_LABEL[sig.state]);
+const spanText = (n, unit) => (unit === 'hour' ? `${n}시간` : n === 1 ? '하루' : `${n}일`);
+const trafficName = (source) => TRAFFIC_NAME[source] ?? source;
+
+function reboundText(r, unit) {
+  const when = unit === 'hour' ? whenKorean(r.to.at) : shortDate(r.to.at);
+  return `${spanText(r.stall, unit)} 그대로였다가 ${when}부터 +${fmt(r.gain)}회`;
+}
+
+// 근거 숫자: 최근 증가(또는 다시 오른 때)와 전체 조회수. 받은 값의 차이만 쓴다.
+function flowFacts(sig) {
+  const parts = [];
+  if (sig.state === 'rebound' && sig.rebound) parts.push(reboundText(sig.rebound, sig.unit));
+  else if (sig.recent?.span > 0) parts.push(`최근 ${spanText(sig.recent.span, sig.unit)} +${fmt(sig.recent.gain)}회`);
+  if (sig.total != null) parts.push(`전체 ${fmt(sig.total)}회`);
+  return parts.join(' · ');
+}
+
+// 유튜브는 정책상 직접 만든 판단 말을 붙이지 않는다. 유튜브가 준 숫자를 많은 순으로 늘어놓기만 한다.
+function signalLineHtml(p) {
+  const facts = flowFacts(p.signal);
+  if (p.platform === 'youtube') {
+    const top = p.traffic?.sources[0];
+    const text = [top ? `가장 많이 들어온 길 ${trafficName(top.source)} ${fmt(top.views)}회` : '', facts].filter(Boolean).join(' · ');
+    return text ? `<div class="signal muted">${esc(text)}</div>` : '';
+  }
+  return `<div class="signal"><b>${esc(flowLabel(p.signal))}</b>${facts ? ` <span class="muted">${esc(facts)}</span>` : ''}</div>`;
+}
+
+function flowCardHtml(info) {
+  const sig = info.signal;
+  const facts = flowFacts(sig);
+  const earlier = sig.rebound && sig.state !== 'rebound' ? `<p class="note">멈췄다가 다시 오른 때: ${esc(reboundText(sig.rebound, sig.unit))}</p>` : '';
+  if (info.platform === 'youtube') {
+    const t = info.traffic;
+    const body = t?.sources.length
+      ? `<ul class="traffic">${t.sources.map((x) => `<li><span>${esc(trafficName(x.source))}</span><b class="num">${fmt(x.views)}회</b></li>`).join('')}</ul>
+        <p class="note">유튜브 분석 기준, 게시일부터 ${esc(shortDate(t.date))}까지 누적이에요. 최근 며칠은 유튜브가 아직 집계하지 않아 빠질 수 있어요.</p>`
+      : '<p class="note">유입 경로는 유튜브 분석 권한을 허용한 다음 날 아침 수집부터 보여요.</p>';
+    return `<div class="card"><h2 class="section-title">들어온 길</h2>${body}
+      ${facts ? `<p class="note">조회 흐름: ${esc(facts)}</p>` : ''}${earlier}
+      <p class="note muted">유튜브는 정책상 직접 만든 판단을 붙이지 않고, 유튜브가 준 숫자를 많은 순으로만 보여 드려요.</p></div>`;
+  }
+  return `<div class="card"><h2 class="section-title">지금 흐름</h2>
+    <p class="flow-label">${esc(flowLabel(sig))}</p>${facts ? `<p class="note">${esc(facts)}</p>` : ''}${earlier}
+    <p class="note muted">${esc(PLATFORM_NAME[info.platform])}은 어디서 들어왔는지 알려 주지 않아요. 올린 지 하루가 지나도 조회가 계속 늘면 추천으로 퍼지는 것으로 봐요(추정).</p></div>`;
+}
+
 function statsHtml(p) {
   return `<div class="stats num">
     <span>조회 <b>${fmt(p.views)}</b> ${p.viewsChange != null ? deltaHtml(p.viewsChange) : ''}</span>
@@ -478,6 +563,7 @@ function renderPosts() {
       <div>
         <div class="meta"><span class="dot ${p.platform}"></span>${esc(PLATFORM_NAME[p.platform])} · ${esc(FORMAT_LABEL[p.format] ?? p.format)} · ${esc(ageKorean(p.publishedAt))}${multipleBadge(p.multiple)}</div>
         <div class="title">${esc(p.title || '(제목 없음)')}</div>
+        ${signalLineHtml(p)}
         ${statsHtml(p)}
         ${firstDayMode ? firstDayHtml(p) : ''}
       </div>
@@ -540,6 +626,8 @@ function hourlyCardHtml(post) {
       : `시간별 곡선은 다음 수집부터 보여요. 1시간마다 기록이 하나씩 쌓여요.${curve.length ? ` 지금은 게시 후 ${hourLabel(curve[0].hour)}째 기록 하나뿐이에요.` : ''}`;
     return `<div class="card">${head}<p class="note">${esc(note)}</p></div>`;
   }
+  const rebound = findRebound(curve.map((p) => ({ t: p.hour, views: p.views, at: p.at })), FLOW.STALL_HOURS, FLOW.REBOUND_HOURS);
+  const reboundNote = rebound ? `<p class="note">멈췄다가 다시 오른 때: <b>${esc(reboundText(rebound, 'hour'))}</b></p>` : '';
   const byHour = new Map(curve.map((p) => [String(p.hour), p]));
   const first = curve[0].hour;
   const keys = Array.from({ length: curve.at(-1).hour - first + 1 }, (_, i) => String(first + i));
@@ -556,7 +644,7 @@ function hourlyCardHtml(post) {
     },
   });
   const rows = [...curve].reverse().map((p) => `<tr><td>${esc(hourLabel(p.hour))}째 (${esc(whenKorean(p.at))})</td><td class="num">${fmt(p.views)}</td></tr>`).join('');
-  return `<div class="card">${head}<div class="chart" data-chart="hourly"></div>
+  return `<div class="card">${head}${reboundNote}<div class="chart" data-chart="hourly"></div>
     <details class="table-view"><summary>숫자로 보기</summary><table><thead><tr><th>게시 후</th><th>누적 조회수</th></tr></thead><tbody>${rows}</tbody></table></details></div>`;
 }
 
@@ -613,9 +701,14 @@ function renderDetail(id) {
         ${info.saves == null ? '' : stat('저장', info.saves)}
         ${info.reach == null ? '' : stat('도달', info.reach)}
         ${info.avgWatchMs == null ? '' : `<div class="stat"><small class="muted">평균 시청</small><b>${(info.avgWatchMs / 1000).toFixed(1)}초</b></div>`}
+        ${info.avgViewPct == null ? '' : `<div class="stat"><small class="muted">평균 시청 비율</small><b>${Number(info.avgViewPct).toFixed(1)}%</b></div>`}
+        ${info.skipRate == null ? '' : `<div class="stat"><small class="muted">넘김 비율</small><b>${Number(info.skipRate).toFixed(1)}%</b></div>`}
+        ${info.follows == null ? '' : stat('이 글로 팔로우', info.follows)}
+        ${info.profileVisits == null ? '' : stat('프로필 방문', info.profileVisits)}
       </div>
       <a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>
     </div>
+    ${flowCardHtml(info)}
     ${hourlyCardHtml(post)}
     ${multipleCardHtml(post, info.multiple)}
     <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;

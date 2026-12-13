@@ -32,6 +32,16 @@ export function publishedDay(post) {
   return koreaToday(Date.parse(post.published_at));
 }
 
+function groupBy(rows, keyOf) {
+  const out = new Map();
+  for (const r of rows) {
+    const k = keyOf(r);
+    if (!out.has(k)) out.set(k, []);
+    out.get(k).push(r);
+  }
+  return out;
+}
+
 function latestSnapshot(post, onOrBefore = '9999-12-31') {
   const date = [...post.daily.keys()].filter((d) => d <= onOrBefore).sort().at(-1);
   return date ? { date, ...post.daily.get(date) } : null;
@@ -40,14 +50,28 @@ function latestSnapshot(post, onOrBefore = '9999-12-31') {
 // 조회 결과를 날짜로 찾기 쉬운 모양으로 바꾼다.
 // post_hourly 는 게시글마다 가장 최근 시간 기록 하나만, accountHourlyRows 는 최근 것부터 받는다.
 // firstDayRows 는 게시 후 24시간 무렵에 받은 조회수(post_first_day 보기, 최근 30일 글만).
-export function buildDataset({ accountRows, postRows, accountHourlyRows = [], firstDayRows = [] }) {
+// recentHourlyRows 는 최근 며칠의 시간 기록 [{ post_id, captured_at, views }](흐름 판단용),
+// trafficRows 는 유튜브 유입 경로 [{ post_id, snapshot_date, source, views }](게시글마다 가장 최근 날짜만 쓴다).
+export function buildDataset({ accountRows, postRows, accountHourlyRows = [], firstDayRows = [], recentHourlyRows = [], trafficRows = [] }) {
   const accounts = new Map(accountRows.map((r) => [`${r.platform}|${r.snapshot_date}`, r]));
   const firstDay = new Map(firstDayRows.map((r) => [r.post_id, { views: r.views, at: r.captured_at }]));
+  const hourlyByPost = groupBy(recentHourlyRows, (r) => r.post_id);
+  const trafficByPost = new Map();
+  for (const [postId, rows] of groupBy(trafficRows, (r) => r.post_id)) {
+    const date = rows.map((r) => r.snapshot_date).sort().at(-1);
+    trafficByPost.set(postId, {
+      date,
+      sources: rows.filter((r) => r.snapshot_date === date).map((r) => ({ source: r.source, views: r.views }))
+        .sort((a, b) => b.views - a.views),
+    });
+  }
   const posts = postRows.map((p) => ({
     ...p,
     daily: new Map((p.post_daily ?? []).map((d) => [d.snapshot_date, d])),
     latestHourly: p.post_hourly?.[0] ?? null,
     firstDay: firstDay.get(p.id) ?? null,
+    recentHourly: hourlyByPost.get(p.id) ?? [],
+    traffic: trafficByPost.get(p.id) ?? null,
   }));
   const dates = [...new Set(accountRows.map((r) => r.snapshot_date))].sort();
   const latestAccountHourly = new Map();
@@ -64,20 +88,25 @@ export function buildDataset({ accountRows, postRows, accountHourlyRows = [], fi
 export function currentPostValues(post) {
   const daily = latestSnapshot(post);
   const hourly = post.latestHourly;
-  const values = (row, at) => ({
-    views: row?.views ?? null,
-    likes: row?.likes ?? null,
-    comments: row?.comments ?? null,
-    shares: row?.shares ?? null,
-    saves: row?.saves ?? null,
-    reach: row?.reach ?? null,
-    avgWatchMs: row?.avg_watch_ms ?? null,
-    at,
-  });
-  if (hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(daily.collected_at ?? `${daily.date}T00:00:00+09:00`))) {
-    return values(hourly, hourly.captured_at);
-  }
-  return values(daily, daily?.collected_at ?? null);
+  const dailyAt = daily && (daily.collected_at ?? `${daily.date}T00:00:00+09:00`);
+  const hourlyNewer = hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(dailyAt));
+  const [newer, older] = hourlyNewer ? [hourly, daily] : [daily, hourly];
+  // 유튜브 분석 숫자처럼 하루 수집에만 있는 값은 더 최근 기록에 비어 있어서, 그때만 다른 기록에서 가져온다.
+  const pick = (key) => newer?.[key] ?? older?.[key] ?? null;
+  return {
+    views: pick('views'),
+    likes: pick('likes'),
+    comments: pick('comments'),
+    shares: pick('shares'),
+    saves: pick('saves'),
+    reach: pick('reach'),
+    avgWatchMs: pick('avg_watch_ms'),
+    follows: pick('follows'),
+    profileVisits: pick('profile_visits'),
+    skipRate: pick('skip_rate'),
+    avgViewPct: pick('avg_view_pct'),
+    at: hourlyNewer ? hourly.captured_at : daily?.collected_at ?? null,
+  };
 }
 
 // 지금 팔로워 수: 그날 하루 기록과 마지막 시간 기록 중 더 최근 것.
@@ -228,6 +257,7 @@ export function collectionHealth(runs, now = Date.now()) {
 // 통합 게시글 순위: 최근 windowDays 일 안에 올린 게시글을 최신 조회수 순으로.
 export function rankPosts(ds, windowDays, now = Date.now()) {
   const since = now - windowDays * DAY_MS;
+  const now0 = now;
   return ds.posts
     .filter((p) => Date.parse(p.published_at) >= since)
     .map((p) => {
@@ -249,6 +279,12 @@ export function rankPosts(ds, windowDays, now = Date.now()) {
         saves: now.saves,
         reach: now.reach,
         avgWatchMs: now.avgWatchMs,
+        follows: now.follows,
+        profileVisits: now.profileVisits,
+        skipRate: now.skipRate,
+        avgViewPct: now.avgViewPct,
+        traffic: p.traffic,
+        signal: postSignal(p, p.recentHourly, now0),
         updatedAt: now.at,
         firstDay: p.firstDay,
         // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
@@ -349,4 +385,74 @@ export function hourlyCurve(post, rows) {
     if (!seen || r.captured_at > seen.at) byHour.set(hour, { hour, at: r.captured_at, views: r.views });
   }
   return [...byHour.values()].sort((a, b) => a.hour - b.hour);
+}
+
+// ---------- 흐름: 알고리즘이 계속 보여 주는지 ----------
+// 인스타그램·쓰레드는 유입 경로를 주지 않아서, 첫날 이후에도 조회가 계속 늘면 추천으로 퍼지는 것으로 본다(추정).
+// 유튜브는 이 판단 말을 붙이지 않고 같은 숫자(최근 증가, 멈췄다가 다시 오른 때)만 보여 준다(화면 쪽에서 처리).
+export const FLOW = {
+  EARLY_HOURS: 24, // 이보다 어린 글은 판단하지 않는다
+  RECENT_HOURS: 6, // "계속 퍼지는 중"을 보는 최근 시간
+  STALL_HOURS: 12, // 이만큼 거의 그대로면 멈춤(밤사이 잠깐 쉬는 것과 구분하려고 길게)
+  REBOUND_HOURS: 6, // 멈춘 뒤 이 시간 안에 다시 오르면 "다시 오름"
+  REBOUND_FRESH_HOURS: 24, // 다시 오른 지 이 시간 안이면 지금 상태로 보여 준다
+  HOURLY_HOURS: 7 * 24 + 6, // 시간 기록이 쌓이는 동안(올린 지 7일, 여유 6시간)
+};
+const movingMin = (total) => Math.max(5, Math.ceil(total * 0.03));
+const reboundMin = (total) => Math.max(10, Math.ceil(total * 0.05));
+const STILL = 1; // 이만큼 이하로 늘면 "그대로"
+
+// points: [{ t, views, at }] (t 오름차순, 시간 또는 일). 마지막 "멈춤 → 다시 오름"을 찾는다.
+export function findRebound(points, stall, within) {
+  let found = null;
+  let i = 0;
+  while (i < points.length) {
+    let j = i;
+    while (j + 1 < points.length && points[j + 1].views - points[i].views <= STILL) j++;
+    if (points[j].t - points[i].t >= stall) {
+      let k = j;
+      while (k + 1 < points.length && points[k + 1].t - points[j].t <= within) k++;
+      const gain = points[k].views - points[j].views;
+      if (k > j && gain >= reboundMin(points[j].views)) {
+        found = { stall: points[j].t - points[i].t, from: points[i], to: points[j], end: points[k], gain };
+      }
+    }
+    i = j + 1;
+  }
+  return found;
+}
+
+// 마지막 기록과 span 전(없으면 가장 오래된) 기록 사이 증가량.
+function gainOver(points, span) {
+  const last = points.at(-1);
+  const base = [...points].reverse().find((p) => p.t <= last.t - span) ?? points[0];
+  return { gain: last.views - base.views, span: last.t - base.t };
+}
+
+// state: early(하루 전) | spreading(계속 퍼지는 중) | stalled(멈춤) | rebound(멈췄다가 다시 오르는 중) | unknown(기록 부족)
+// unit: 'hour'(시간 기록으로 판단) | 'day'(하루 기록으로 판단). rebound: 찾은 마지막 "다시 오름"(지금 상태와 별개로).
+export function postSignal(post, hourlyRows, now = Date.now()) {
+  const ageHours = (now - Date.parse(post.published_at)) / 3_600_000;
+  const curve = hourlyCurve(post, hourlyRows).map((p) => ({ t: p.hour, views: p.views, at: p.at }));
+  const base = { ageHours, total: null, recent: null, rebound: null };
+  if (ageHours <= FLOW.HOURLY_HOURS && curve.length) {
+    const total = curve.at(-1).views;
+    const out = { ...base, unit: 'hour', total };
+    if (curve.length >= 2) out.recent = gainOver(curve, FLOW.RECENT_HOURS);
+    if (ageHours < FLOW.EARLY_HOURS) return { ...out, state: 'early' };
+    out.rebound = findRebound(curve, FLOW.STALL_HOURS, FLOW.REBOUND_HOURS);
+    if (out.rebound && now - Date.parse(out.rebound.end.at) <= FLOW.REBOUND_FRESH_HOURS * 3_600_000) return { ...out, state: 'rebound' };
+    if (curve.length < 2) return { ...out, state: 'unknown' };
+    if (out.recent.gain >= movingMin(total) && out.recent.span >= FLOW.RECENT_HOURS / 2) return { ...out, state: 'spreading' };
+    const longer = gainOver(curve, FLOW.STALL_HOURS);
+    if (longer.span < FLOW.STALL_HOURS / 2) return { ...out, state: 'unknown' };
+    return { ...out, recent: longer, state: longer.gain >= movingMin(total) ? 'spreading' : 'stalled' };
+  }
+  if (ageHours < FLOW.EARLY_HOURS) return { ...base, unit: 'hour', state: 'early' };
+  const points = growthCurve(post).filter((p) => p.views != null).map((p) => ({ t: p.age, views: p.views, at: p.date }));
+  if (points.length < 2) return { ...base, unit: 'day', total: points[0]?.views ?? null, state: 'unknown' };
+  const total = points.at(-1).views;
+  const out = { ...base, unit: 'day', total, recent: gainOver(points, 1), rebound: findRebound(points, 2, 1) };
+  if (out.rebound && out.rebound.end === points.at(-1)) return { ...out, state: 'rebound' };
+  return { ...out, state: out.recent.gain >= movingMin(total) ? 'spreading' : 'stalled' };
 }

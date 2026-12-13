@@ -15,7 +15,7 @@
 //   appsecret_proof = HMAC-SHA256(key=앱 시크릿, 토큰)          - graph-api/securing-requests
 //   게시글 인사이트 views, shares, reach, saved, 릴스만 ig_reels_avg_watch_time.
 //     같은 권한(instagram_manage_insights), 최대 48시간 지연      - instagram-media/insights
-import type { Collector, CollectorContext, PostFormat, PostSnapshot } from './types.ts';
+import type { Collector, CollectorContext, PostFormat, PostSnapshot, ReachSplit } from './types.ts';
 import { SCOPE_DAYS } from './types.ts';
 import { hmacHex, keepFresh, saveWithRetry, type TokenInfo as BaseTokenInfo } from './meta_token.ts';
 
@@ -273,33 +273,46 @@ function metricValue(data: { name: string; values?: { value: number }[]; total_v
 }
 
 // 게시글 인사이트는 모두 같은 읽기 권한(instagram_manage_insights)으로 받는다.
-// 저장·도달·평균 시청 시간(릴스만, 밀리초)은 형식마다 받을 수 있는 값이 달라서, 거절되면 기본 값만 다시 받는다.
+// 형식마다 받을 수 있는 값이 달라서 단계별로 묻는다. 거절되면 다음 단계(더 적은 값)로, 끝내 거절되면 기본 값만.
+//   평균 시청 시간은 밀리초, 넘김 비율(reels_skip_rate)은 릴스만, 팔로우·프로필 방문은 피드 글만 준다.
+//   - developers.facebook.com/docs/instagram-platform/reference/instagram-media/insights
+// 게시글 단위로는 팔로워·비팔로워를 나눠 주지 않는다(나누기는 프로필 버튼·스토리 넘김뿐). 그래서 계정 단위로 받는다.
 const BASE_METRICS = ['views', 'shares'];
-const EXTRA_METRICS: Partial<Record<PostFormat, string[]>> = {
-  reel: ['reach', 'saved', 'ig_reels_avg_watch_time'],
-  video: ['reach', 'saved'],
-  photo: ['reach', 'saved'],
-  carousel: ['reach', 'saved'],
+const FEED_TIERS = [['reach', 'saved', 'follows', 'profile_visits'], ['reach', 'saved']];
+const EXTRA_TIERS: Partial<Record<PostFormat, string[][]>> = {
+  reel: [['reach', 'saved', 'ig_reels_avg_watch_time', 'reels_skip_rate'], ['reach', 'saved', 'ig_reels_avg_watch_time']],
+  video: FEED_TIERS,
+  photo: FEED_TIERS,
+  carousel: FEED_TIERS,
+};
+const METRIC_LABEL: Record<string, string> = {
+  reach: '도달', saved: '저장', ig_reels_avg_watch_time: '평균 시청 시간', reels_skip_rate: '넘김 비율',
+  follows: '팔로우', profile_visits: '프로필 방문',
 };
 
 async function withInsights(graph: Graph, media: Media[], warnings: string[]): Promise<PostSnapshot[]> {
   const failures: string[] = [];
-  const extraRefused = new Map<PostFormat, string>();
+  // 형식별로 지금 쓰는 단계와 마지막 거절 사유.
+  const tierOf = new Map<PostFormat, number>();
+  const refused = new Map<PostFormat, string>();
   const out: PostSnapshot[] = new Array(media.length);
   let next = 0;
 
   async function insights(m: Media, format: PostFormat) {
     const ask = async (metrics: string[]) => (await graph(`${m.id}/insights`, { metric: metrics.join(',') })).data ?? [];
-    const extra = extraRefused.has(format) ? [] : EXTRA_METRICS[format] ?? [];
-    if (!extra.length) return ask(BASE_METRICS);
-    try {
-      return await ask([...BASE_METRICS, ...extra]);
-    } catch (e) {
-      if (!(e instanceof GraphError)) throw e;
-      const data = await ask(BASE_METRICS);
-      extraRefused.set(format, e.message);
-      return data;
+    const tiers = EXTRA_TIERS[format] ?? [];
+    for (let t = tierOf.get(format) ?? 0; t < tiers.length; t++) {
+      try {
+        return await ask([...BASE_METRICS, ...tiers[t]]);
+      } catch (e) {
+        if (!(e instanceof GraphError)) throw e;
+        if ((tierOf.get(format) ?? 0) <= t) {
+          tierOf.set(format, t + 1);
+          refused.set(format, e.message);
+        }
+      }
     }
+    return ask(BASE_METRICS);
   }
 
   async function worker() {
@@ -327,12 +340,20 @@ async function withInsights(graph: Graph, media: Media[], warnings: string[]): P
         saves: metric('saved'),
         reach: metric('reach'),
         avgWatchMs: metric('ig_reels_avg_watch_time'),
+        follows: metric('follows'),
+        profileVisits: metric('profile_visits'),
+        skipRate: metric('reels_skip_rate'),
       };
     }
   }
   await Promise.all(Array.from({ length: INSIGHT_CONCURRENCY }, worker));
   if (failures.length) warnings.push(`게시글 ${failures.length}개의 조회수를 받지 못함: ${failures[0]}`);
-  for (const [format, message] of extraRefused) warnings.push(`${format} 게시글의 저장·도달 값을 받지 못함: ${message}`);
+  for (const [format, message] of refused) {
+    const tiers = EXTRA_TIERS[format] ?? [];
+    const t = tierOf.get(format)!;
+    const missing = t >= tiers.length ? '저장·도달' : tiers[t - 1].filter((n) => !tiers[t].includes(n)).map((n) => METRIC_LABEL[n] ?? n).join('·');
+    warnings.push(`${format} 게시글의 ${missing} 값을 받지 못함: ${message}`);
+  }
   return out;
 }
 
@@ -349,6 +370,26 @@ async function dayViews(graph: Graph, igId: string, kstDay: string): Promise<num
   return metricValue(body.data ?? [], 'views');
 }
 
+// KST 하루 동안의 계정 도달을 팔로워·비팔로워로 나눈 값. 나누기는 total_value 일 때만 온다.
+//   - developers.facebook.com/docs/instagram-platform/api-reference/instagram-user/insights
+async function dayReach(graph: Graph, igId: string, kstDay: string): Promise<ReachSplit | null> {
+  const since = Date.parse(`${kstDay}T00:00:00+09:00`) / 1000;
+  const body = await graph(`${igId}/insights`, {
+    metric: 'reach',
+    period: 'day',
+    metric_type: 'total_value',
+    breakdown: 'follow_type',
+    since: String(since),
+    until: String(since + 86_400),
+  });
+  const item = (body.data ?? []).find((d: { name: string }) => d.name === 'reach');
+  if (!item) return null;
+  const results: { dimension_values?: string[]; value: number }[] = item.total_value?.breakdowns?.[0]?.results ?? [];
+  if (!results.length) return item.total_value?.value === 0 ? { followers: 0, nonFollowers: 0 } : null;
+  const of = (type: string) => results.find((r) => r.dimension_values?.[0] === type)?.value ?? 0;
+  return { followers: of('FOLLOWER'), nonFollowers: of('NON_FOLLOWER') };
+}
+
 function addDays(date: string, days: number): string {
   return new Date(Date.parse(`${date}T00:00:00Z`) + days * DAY_MS).toISOString().slice(0, 10);
 }
@@ -362,28 +403,41 @@ export const collectInstagram: Collector = async (ctx) => {
   const igId = await pickAccount(graph, await candidateAccounts(graph, info, warnings), Deno.env.get('INSTAGRAM_ACCOUNT'));
   const me = await graph(igId, { fields: 'username,followers_count' });
 
-  // 오늘 줄의 하루 조회수 = 어제(KST) 하루 조회수. 지난 줄은 늦게 확정된 값으로 고친다.
-  // 하루 단위 값이라 매일 아침 수집에서만 읽는다.
+  // 오늘 줄의 하루 조회수·도달 = 어제(KST) 하루 값. 지난 줄은 늦게 확정된 값으로 고친다(최대 48시간 늦음).
+  // 하루 단위 값이라 매일 아침 수집에서만 읽는다. 하나가 실패해도 다른 값은 받는다.
   let viewsDay: number | null = null;
-  const viewsDayCorrections: { date: string; viewsDay: number }[] = [];
+  let reach: ReachSplit | null = null;
+  const viewsDayCorrections: { date: string; viewsDay: number | null; reach?: ReachSplit }[] = [];
   if (ctx.scope === 'full') {
-    try {
-      viewsDay = await dayViews(graph, igId, addDays(ctx.today, -1));
-      for (let back = 1; back <= CORRECTION_DAYS; back++) {
-        const rowDate = addDays(ctx.today, -back);
-        const v = await dayViews(graph, igId, addDays(rowDate, -1));
-        if (v != null) viewsDayCorrections.push({ date: rowDate, viewsDay: v });
+    const errors = new Map<string, string>();
+    const attempt = async <T>(what: string, read: () => Promise<T>): Promise<T | null> => {
+      try {
+        return await read();
+      } catch (e) {
+        if (!errors.has(what)) errors.set(what, e instanceof Error ? e.message : String(e));
+        return null;
       }
-    } catch (e) {
-      warnings.push(`계정 조회수를 받지 못함: ${e instanceof Error ? e.message : String(e)}`);
+    };
+    for (let back = 0; back <= CORRECTION_DAYS; back++) {
+      const rowDate = addDays(ctx.today, -back);
+      const day = addDays(rowDate, -1);
+      const v = await attempt('계정 조회수를', () => dayViews(graph, igId, day));
+      const r = await attempt('계정 도달(팔로워·비팔로워)을', () => dayReach(graph, igId, day));
+      if (back === 0) {
+        viewsDay = v;
+        reach = r;
+      } else if (v != null || r) {
+        viewsDayCorrections.push({ date: rowDate, viewsDay: v, ...(r ? { reach: r } : {}) });
+      }
     }
+    for (const [what, message] of errors) warnings.push(`${what} 받지 못함: ${message}`);
   }
 
   const media = await recentMedia(graph, igId, SCOPE_DAYS[ctx.scope], warnings);
   const posts = await withInsights(graph, media, warnings);
 
   return {
-    account: { followers: me.followers_count ?? null, totalViews: null, viewsDay },
+    account: { followers: me.followers_count ?? null, totalViews: null, viewsDay, reach },
     viewsDayCorrections,
     posts,
     warnings,

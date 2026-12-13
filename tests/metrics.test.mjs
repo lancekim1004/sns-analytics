@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { addDays, buildDataset, collectionHealth, dailyViews, growthCurve, hourlyCurve, postMultiple, rankPosts, sortByFirstDay, summarize, trendSeries } from '../docs/metrics.js';
+import { addDays, buildDataset, collectionHealth, dailyViews, findRebound, growthCurve, hourlyCurve, postMultiple, postSignal, rankPosts, sortByFirstDay, summarize, trendSeries } from '../docs/metrics.js';
 
 const NOW = Date.parse('2026-12-20T00:30:00Z'); // 한국 시간 12월 20일 09:30
 const dates = (from, n) => Array.from({ length: n }, (_, i) => addDays(from, i));
@@ -263,4 +263,90 @@ test('인스타그램 저장·도달·평균 시청 시간은 가장 최근 기�
   });
   const [p] = rankPosts(ds, 7, NOW);
   assert.deepEqual([p.views, p.saves, p.reach, p.avgWatchMs], [40, 3, 35, 4200]);
+});
+
+// ---------- 흐름 ----------
+const H = 3_600_000;
+// 게시 시각과 "게시 후 h시간째 누적 조회수" 목록으로 글과 시간 기록을 만든다.
+function flowPost(hoursAgo, viewsByHour, platform = 'instagram') {
+  const published = NOW - hoursAgo * H;
+  const post = { id: 9, platform, published_at: new Date(published).toISOString(), daily: new Map() };
+  const rows = viewsByHour.map((views, h) => ({ captured_at: new Date(published + (h + 0.5) * H).toISOString(), views }));
+  return { post, rows };
+}
+const flat = (n, v) => Array(n).fill(v);
+const ramp = (n, from, step) => Array.from({ length: n }, (_, i) => from + i * step);
+
+test('흐름: 올린 지 하루가 안 되면 판단하지 않는다', () => {
+  const { post, rows } = flowPost(10, ramp(10, 0, 30));
+  const s = postSignal(post, rows, NOW);
+  assert.equal(s.state, 'early');
+  assert.deepEqual(s.recent, { gain: 180, span: 6 }, '근거 숫자는 그래도 보여 준다');
+});
+
+test('흐름: 하루가 지나도 최근 6시간에 전체의 3% 넘게 늘면 계속 퍼지는 중', () => {
+  const { post, rows } = flowPost(30, ramp(30, 0, 10));
+  const s = postSignal(post, rows, NOW);
+  assert.equal(s.state, 'spreading');
+  assert.deepEqual([s.total, s.recent.gain, s.unit], [290, 60, 'hour']);
+});
+
+test('흐름: 하루가 지나 최근 12시간 거의 그대로면 초기 노출에서 멈춤', () => {
+  const { post, rows } = flowPost(36, [...ramp(20, 0, 20), ...flat(16, 380)]);
+  const s = postSignal(post, rows, NOW);
+  assert.equal(s.state, 'stalled');
+  assert.deepEqual(s.recent, { gain: 0, span: 12 });
+});
+
+test('흐름: 12시간 넘게 그대로였다가 6시간 안에 다시 오르면 다시 오르는 중, 멈춘 길이와 오른 양을 준다', () => {
+  const { post, rows } = flowPost(40, [...ramp(10, 0, 20), ...flat(14, 180), 200, 230, 260, ...flat(13, 260)]);
+  const s = postSignal(post, rows, NOW);
+  assert.equal(s.state, 'rebound');
+  assert.deepEqual([s.rebound.stall, s.rebound.gain], [14, 80]);
+  assert.equal(s.rebound.to.t, 23, '멈춤이 끝난(다시 오르기 직전) 시간');
+});
+
+test('흐름: 밤사이 몇 시간 쉬었다 오르는 것은 다시 오름으로 보지 않는다', () => {
+  const points = [...ramp(10, 0, 20), ...flat(8, 180), ...ramp(10, 200, 20)].map((views, t) => ({ t, views, at: '' }));
+  assert.equal(findRebound(points, 12, 6), null);
+});
+
+test('흐름: 올린 지 7일 지난 글은 하루 기록으로 판단한다', () => {
+  const daily = (vals) => new Map(vals.map((views, i) => [addDays('2026-12-01', i), { views }]));
+  const post = { id: 1, platform: 'threads', published_at: '2026-11-30T16:00:00Z' };
+  assert.equal(postSignal({ ...post, daily: daily([10, 50, 80, 80, 80, 80, 81]) }, [], NOW).state, 'stalled');
+  const back = postSignal({ ...post, daily: daily([10, 50, 80, 80, 80, 81, 140]) }, [], NOW);
+  assert.deepEqual([back.state, back.unit, back.rebound.stall, back.rebound.gain], ['rebound', 'day', 3, 59]);
+});
+
+test('게시글 순위에 흐름과 유튜브 유입 경로(가장 최근 날짜, 많은 순)가 붙는다', () => {
+  const published = new Date(NOW - 30 * H).toISOString();
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [{ id: 5, platform: 'youtube', title: 'v', url: 'u', format: 'video', published_at: published, post_daily: [], post_hourly: [] }],
+    recentHourlyRows: ramp(30, 0, 10).map((views, h) => ({ post_id: 5, captured_at: new Date(NOW - (30 - h - 0.5) * H).toISOString(), views })),
+    trafficRows: [
+      { post_id: 5, snapshot_date: '2026-12-18', source: 'YT_SEARCH', views: 1 },
+      { post_id: 5, snapshot_date: '2026-12-19', source: 'YT_SEARCH', views: 9 },
+      { post_id: 5, snapshot_date: '2026-12-19', source: 'RELATED_VIDEO', views: 40 },
+    ],
+  });
+  const [p] = rankPosts(ds, 7, NOW);
+  assert.equal(p.signal.state, 'spreading');
+  assert.deepEqual(p.traffic, { date: '2026-12-19', sources: [{ source: 'RELATED_VIDEO', views: 40 }, { source: 'YT_SEARCH', views: 9 }] });
+});
+
+test('하루 수집에만 있는 값은 더 최근 시간 기록이 비어 있어도 보인다', () => {
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [{
+      id: 6, platform: 'youtube', title: 'v', url: 'u', format: 'video', published_at: '2026-12-15T00:00:00Z',
+      post_daily: [{ snapshot_date: '2026-12-20', views: 100, avg_watch_ms: 184000, avg_view_pct: 12.3, collected_at: '2026-12-19T21:00:00Z' }],
+      post_hourly: [{ captured_at: '2026-12-20T00:00:00Z', views: 120, avg_watch_ms: null, avg_view_pct: null }],
+    }],
+  });
+  const [p] = rankPosts(ds, 7, NOW);
+  assert.equal(p.views, 120);
+  assert.equal(p.avgWatchMs, 184000);
+  assert.equal(p.avgViewPct, 12.3);
 });

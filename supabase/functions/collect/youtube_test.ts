@@ -1,7 +1,7 @@
 // 실행: npx -y deno@latest test --allow-env supabase/functions/collect/youtube_test.ts
 // 구글·유튜브 응답을 흉내 낸 가짜 fetch 로 연결과 수집을 확인한다(네트워크를 쓰지 않는다).
 import { assert, assertEquals, assertMatch, assertRejects } from 'jsr:@std/assert@1';
-import { collectYouTube, connectYouTube, READ_SCOPE } from './youtube.ts';
+import { ANALYTICS_SCOPE, collectYouTube, connectYouTube, READ_SCOPE } from './youtube.ts';
 import type { ConnectDeps } from './connect.ts';
 import type { CollectorContext, StoredToken } from './types.ts';
 
@@ -177,12 +177,12 @@ async function startState(d: ConnectDeps): Promise<string> {
 
 const callback = (state: string, code = 'CODE') => new URL(`${REDIRECT}?state=${encodeURIComponent(state)}&code=${code}&scope=${encodeURIComponent(READ_SCOPE)}`);
 
-Deno.test('코드 없이 열면 읽기 권한 하나만, 갱신 토큰을 받도록 구글 권한 창으로 보낸다', async () => {
+Deno.test('코드 없이 열면 읽기 전용 두 권한만, 갱신 토큰을 받도록 구글 권한 창으로 보낸다', async () => {
   const res = await connectYouTube(new URL(REDIRECT), deps().d);
   assertEquals(res.status, 302);
   const to = new URL(res.headers.get('location')!);
   assertEquals(`${to.host}${to.pathname}`, 'accounts.google.com/o/oauth2/v2/auth');
-  assertEquals(to.searchParams.get('scope'), READ_SCOPE);
+  assertEquals(to.searchParams.get('scope'), `${READ_SCOPE} ${ANALYTICS_SCOPE}`);
   assertEquals(to.searchParams.get('access_type'), 'offline');
   assertEquals(to.searchParams.get('prompt'), 'consent');
   assertEquals(to.searchParams.get('redirect_uri'), REDIRECT);
@@ -278,6 +278,110 @@ Deno.test('권한 창에서 취소하면 안내만 하고, 코드 교환 오류�
     assertEquals(res.status, 400);
     assert(!body.includes('GSECRET'));
     assertMatch(body, /\*\*\*/);
+  } finally {
+    m.restore();
+  }
+});
+
+// ---------- 분석 보고서 ----------
+const analyticsRoutes = (over: Record<string, Route> = {}) => routes({
+  'oauth2.googleapis.com/token': () => ({ access_token: 'ACCESS-R', scope: `${READ_SCOPE} ${ANALYTICS_SCOPE}`, token_type: 'Bearer' }),
+  'youtubeanalytics.googleapis.com/v2/reports': ({ url }) => {
+    if (url.searchParams.get('dimensions') === 'video') {
+      return {
+        columnHeaders: [{ name: 'video' }, { name: 'views' }, { name: 'averageViewDuration' }, { name: 'averageViewPercentage' }],
+        rows: [['v1', 290, 42, 35.5], ['v2', 75, 20, 88.1]],
+      };
+    }
+    const video = url.searchParams.get('filters');
+    return {
+      columnHeaders: [{ name: 'insightTrafficSourceType' }, { name: 'views' }],
+      rows: video === 'video==v1' ? [['RELATED_VIDEO', 200], ['YT_SEARCH', 90], ['EXT_URL', 0]] : [['SHORTS', 75]],
+    };
+  },
+  ...over,
+});
+const analyticsCalls = (calls: Call[]) => calls.filter((c) => c.url.host === 'youtubeanalytics.googleapis.com');
+
+Deno.test('분석 권한이 있으면 매일 아침 수집에서 평균 시청과 영상별 유입 경로를 받는다', async () => {
+  const m = mockFetch(analyticsRoutes());
+  try {
+    const { ctx, saved } = makeCtx(storedToken({ scopes: [READ_SCOPE, ANALYTICS_SCOPE] }));
+    const snap = await collectYouTube(ctx);
+    assertEquals(snap.warnings, []);
+    const v1 = snap.posts.find((p) => p.externalId === 'v1')!;
+    assertEquals([v1.avgWatchMs, v1.avgViewPct], [42_000, 35.5]);
+    assertEquals(v1.traffic, [{ source: 'RELATED_VIDEO', views: 200 }, { source: 'YT_SEARCH', views: 90 }]);
+    assertEquals(snap.posts.find((p) => p.externalId === 'v2')!.traffic, [{ source: 'SHORTS', views: 75 }]);
+    const calls = analyticsCalls(m.calls);
+    assert(calls.every((c) => c.authorization === 'Bearer ACCESS-R' && c.url.searchParams.get('ids') === 'channel==MINE'));
+    assertEquals(calls.find((c) => c.url.searchParams.get('filters') === 'video==v1')!.url.searchParams.get('endDate'), '2026-12-13');
+    assertEquals(saved, [], '권한이 그대로면 다시 저장하지 않는다');
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('매시간 수집과 분석 권한이 없는 토큰은 분석 보고서를 부르지 않는다', async () => {
+  for (const [scope, scopes] of [['recent', [READ_SCOPE, ANALYTICS_SCOPE]], ['full', [READ_SCOPE]]] as const) {
+    const m = mockFetch(analyticsRoutes(scopes.length === 1
+      ? { 'oauth2.googleapis.com/token': () => ({ access_token: 'ACCESS-R', scope: READ_SCOPE, token_type: 'Bearer' }) }
+      : {}));
+    try {
+      const { ctx } = makeCtx(storedToken({ scopes: [...scopes] }));
+      ctx.scope = scope;
+      const snap = await collectYouTube(ctx);
+      assertEquals(analyticsCalls(m.calls), [], scope);
+      assertEquals(snap.posts.every((p) => p.traffic === undefined), true);
+    } finally {
+      m.restore();
+    }
+  }
+});
+
+Deno.test('분석 보고서가 실패해도 기본 수치는 저장하고 이유를 남긴다', async () => {
+  const m = mockFetch(analyticsRoutes({
+    'youtubeanalytics.googleapis.com/v2/reports': () => ({ status: 403, body: { error: { message: 'Forbidden' } } }),
+  }));
+  try {
+    const snap = await collectYouTube(makeCtx(storedToken({ scopes: [READ_SCOPE, ANALYTICS_SCOPE] })).ctx);
+    assertEquals(snap.posts.map((p) => p.views), [300, 80]);
+    assertEquals(snap.warnings.length, 2);
+    assertMatch(snap.warnings[1], /유입 경로를 받지 못함: YouTube 분석 403/);
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('다시 허용할 때 읽기 전용 두 권한 밖의 권한이 섞이면 저장하지 않아 기존 연결이 그대로 남는다', async () => {
+  const { d, saved } = deps();
+  const state = await startState(d);
+  const m = mockFetch(routes({
+    'oauth2.googleapis.com/token': () => ({
+      access_token: 'A', refresh_token: 'R', token_type: 'Bearer',
+      scope: `${READ_SCOPE} ${ANALYTICS_SCOPE} https://www.googleapis.com/auth/yt-analytics-monetary.readonly`,
+    }),
+  }));
+  try {
+    const res = await connectYouTube(callback(state), d);
+    assertEquals(res.status, 400);
+    assertMatch(await res.text(), /읽기 외 권한/);
+    assertEquals(saved, []);
+  } finally {
+    m.restore();
+  }
+});
+
+Deno.test('두 권한을 모두 허용하면 저장하고 분석 보고서도 받는다고 알린다', async () => {
+  const { d, saved } = deps();
+  const state = await startState(d);
+  const m = mockFetch(routes({
+    'oauth2.googleapis.com/token': () => ({ access_token: 'A', refresh_token: 'R2', scope: `${READ_SCOPE} ${ANALYTICS_SCOPE}`, token_type: 'Bearer' }),
+  }));
+  try {
+    const res = await connectYouTube(callback(state), d);
+    assertMatch(await res.text(), /분석 보고서\(유입 경로, 평균 시청 시간\)도/);
+    assertEquals(saved.map((t) => t.scopes), [[READ_SCOPE, ANALYTICS_SCOPE]]);
   } finally {
     m.restore();
   }

@@ -1,10 +1,19 @@
 import type { SupabaseClient } from 'npm:@supabase/supabase-js@2';
-import type { Platform, PostSnapshot, Scope, Snapshot, StoredToken } from './types.ts';
+import type { Platform, PostSnapshot, ReachSplit, Scope, Snapshot, StoredToken } from './types.ts';
 import { SCOPE_DAYS } from './types.ts';
 
 function check<T>(result: { data: T; error: { message: string } | null }, what: string): T {
   if (result.error) throw new Error(`${what} 저장 실패: ${result.error.message}`);
   return result.data;
+}
+
+// 받은 값만 칸에 넣는다. 받지 못했으면(null) 칸을 건드리지 않는다.
+function reachColumns(r: ReachSplit | null | undefined) {
+  if (!r) return {};
+  return {
+    ...(r.followers != null ? { reach_followers: r.followers } : {}),
+    ...(r.nonFollowers != null ? { reach_non_followers: r.nonFollowers } : {}),
+  };
 }
 
 // 하루 기록(account_daily, post_daily)은 매일 아침 전체 수집(full)에서만 쓴다.
@@ -27,13 +36,16 @@ export async function saveSnapshot(
         followers: snap.account.followers,
         total_views: snap.account.totalViews,
         views_day: snap.account.viewsDay,
+        ...reachColumns(snap.account.reach),
         collected_at: collectedAt,
       }, { onConflict: 'platform,snapshot_date' }),
       'account_daily',
     );
     for (const c of snap.viewsDayCorrections ?? []) {
+      const fix = { ...(c.viewsDay != null ? { views_day: c.viewsDay } : {}), ...reachColumns(c.reach) };
+      if (!Object.keys(fix).length) continue;
       check(
-        await db.from('account_daily').update({ views_day: c.viewsDay })
+        await db.from('account_daily').update(fix)
           .eq('platform', platform).eq('snapshot_date', c.date),
         'account_daily 보정',
       );
@@ -68,6 +80,8 @@ export async function saveSnapshot(
   const values = (p: PostSnapshot) => ({
     views: p.views, likes: p.likes, comments: p.comments, shares: p.shares,
     saves: p.saves ?? null, reach: p.reach ?? null, avg_watch_ms: p.avgWatchMs ?? null,
+    follows: p.follows ?? null, profile_visits: p.profileVisits ?? null,
+    skip_rate: p.skipRate ?? null, avg_view_pct: p.avgViewPct ?? null,
   });
 
   if (scope === 'full') {
@@ -78,6 +92,12 @@ export async function saveSnapshot(
       ),
       'post_daily',
     );
+    const traffic = snap.posts.flatMap((p) => (p.traffic ?? []).map((t) => ({
+      post_id: idOf.get(p.externalId), snapshot_date: date, source: t.source, views: t.views, collected_at: collectedAt,
+    })));
+    if (traffic.length) {
+      check(await db.from('post_traffic_daily').upsert(traffic, { onConflict: 'post_id,snapshot_date,source' }), 'post_traffic_daily');
+    }
   }
   const hourlySince = Date.parse(collectedAt) - SCOPE_DAYS.recent * 86_400_000;
   const young = snap.posts.filter((p) => Date.parse(p.publishedAt) >= hourlySince);

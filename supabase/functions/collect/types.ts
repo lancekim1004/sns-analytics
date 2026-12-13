@@ -12,10 +12,22 @@ export interface PostSnapshot {
   likes: number | null;
   comments: number | null;
   shares: number | null;
-  // 인스타그램만 주는 값. 다른 플랫폼은 비워 둔다.
-  saves?: number | null;
-  reach?: number | null;
-  avgWatchMs?: number | null;
+  // 플랫폼마다 주는 값이 달라서 없으면 비워 둔다.
+  saves?: number | null; // 인스타그램
+  reach?: number | null; // 인스타그램
+  avgWatchMs?: number | null; // 인스타그램 릴스, 유튜브(분석 권한이 있을 때)
+  follows?: number | null; // 인스타그램 피드 글: 이 글을 보고 팔로우한 수
+  profileVisits?: number | null; // 인스타그램 피드 글
+  skipRate?: number | null; // 인스타그램 릴스: 넘긴 비율(인스타가 준 값 그대로)
+  avgViewPct?: number | null; // 유튜브: 평균 시청 비율(유튜브 분석이 준 값 그대로)
+  // 유튜브: 유입 경로별 누적 조회수(게시일부터). 분석 권한이 있을 때 매일 아침 수집에서만.
+  traffic?: { source: string; views: number }[];
+}
+
+// 인스타그램 하루 도달을 팔로워·비팔로워로 나눈 값.
+export interface ReachSplit {
+  followers: number | null;
+  nonFollowers: number | null;
 }
 
 export interface Snapshot {
@@ -23,9 +35,10 @@ export interface Snapshot {
     followers: number | null;
     totalViews: number | null;
     viewsDay: number | null;
+    reach?: ReachSplit | null;
   };
-  // 플랫폼 통계가 늦게 확정될 때 지난 날짜 줄의 하루 조회수를 고쳐 쓴다(이미 있는 줄만).
-  viewsDayCorrections?: { date: string; viewsDay: number }[];
+  // 플랫폼 통계가 늦게 확정될 때 지난 날짜 줄의 하루 값을 고쳐 쓴다(이미 있는 줄만).
+  viewsDayCorrections?: { date: string; viewsDay: number | null; reach?: ReachSplit | null }[];
   posts: PostSnapshot[];
   // 일부만 실패했을 때의 내용. 비어 있지 않으면 수집 기록이 partial 이 된다.
   warnings: string[];

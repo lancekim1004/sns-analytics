@@ -176,3 +176,10 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .table-view th { font-weight: 600; color: var(--text-2); }
 
 .push-actions { margin-top: 12px; }
+.post .signal { margin-top: 4px; font-size: 13px; }
+.post .signal b { font-weight: 650; }
+.traffic { list-style: none; margin: 0; padding: 0; }
+.traffic li { display: flex; justify-content: space-between; padding: 6px 0; border-bottom: 1px solid var(--line); font-size: 14px; }
+.traffic li:last-child { border-bottom: 0; }
+.reach-split { margin-top: 10px; }
+.flow-label { margin: 0 0 4px; font-size: 20px; font-weight: 700; }
