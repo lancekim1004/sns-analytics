@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=648f054e9f';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=14bfe8bb13';
 import {
   addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, postRow, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf,
-} from './metrics.js?v=648f054e9f';
-import { mountLineChart } from './chart.js?v=648f054e9f';
+} from './metrics.js?v=14bfe8bb13';
+import { mountLineChart } from './chart.js?v=14bfe8bb13';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -107,7 +107,7 @@ async function load() {
       .order('captured_at', { referencedTable: 'post_hourly', ascending: false })
       .limit(1, { referencedTable: 'post_hourly' }),
     db.from('collection_runs').select('platform, status, started_at, finished_at, error').order('started_at', { ascending: false }).limit(60),
-    db.from('token_status').select('platform, expires_at'),
+    db.from('token_status').select('platform, expires_at, scopes'),
     db.from('account_hourly').select('platform, captured_at, followers').gte('captured_at', hourlySince)
       .order('captured_at', { ascending: false }).limit(100),
     db.from('post_first_day').select('post_id, captured_at, views'),
@@ -515,7 +515,7 @@ function signalLineHtml(p) {
   const facts = flowFactsHtml(p.signal);
   if (p.platform === 'youtube') {
     const top = p.traffic?.sources[0];
-    const html = [top ? `<span class="nowrap">${esc(`가장 많이 들어온 길 ${trafficName(top.source)} ${fmt(top.views)}회`)}</span>` : '', facts].filter(Boolean).join(' · ');
+    const html = [top ? `<span class="nowrap">${esc(`가장 많은 유입 경로 ${trafficName(top.source)} ${fmt(top.views)}회`)}</span>` : '', facts].filter(Boolean).join(' · ');
     return html ? `<div class="signal muted">${html}</div>` : '';
   }
   return `<div class="signal"><b>${esc(flowLabel(p.signal))}</b>${estTag(p.signal)}${facts ? ` <span class="muted">${facts}</span>` : ''}</div>`;
@@ -534,19 +534,31 @@ function flowCardHtml(info, post, twin) {
   const facts = flowFacts(sig);
   const earlier = sig.rebound && sig.state !== 'rebound' ? `<p class="note">멈췄다가 다시 오른 때: ${esc(reboundText(sig.rebound, sig.unit))}</p>` : '';
   if (info.platform === 'youtube') {
-    const t = info.traffic;
-    const traffic = t?.sources.length
-      ? `<h2 class="section-title">들어온 길</h2><ul class="traffic">${t.sources.map((x) => `<li><span>${esc(trafficName(x.source))}</span><b class="num">${fmt(x.views)}회</b></li>`).join('')}</ul>
-        <p class="note">유튜브 분석 기준, 게시일부터 ${esc(shortDate(t.date))}까지 누적이에요. 최근 며칠은 유튜브가 아직 집계하지 않아 빠질 수 있어요.</p>`
-      : '<p class="note muted">들어온 길과 평균 시청 시간은 유튜브 분석 권한을 다시 허용한 다음 날 아침 수집부터 보여요.</p>';
     return `<div class="card"><h2 class="section-title">시간별 흐름</h2>
       <p class="note">${facts ? esc(facts) : '기록이 더 쌓이면 보여요.'}</p>${earlier}${reuploadNote(post, twin)}
-      <p class="note muted">유튜브는 정책상 직접 만든 판단 말을 붙이지 않고, 유튜브가 준 조회수의 변화만 보여 드려요.</p>
-      ${traffic}</div>`;
+      <p class="note muted">유튜브는 정책상 직접 만든 판단 말을 붙이지 않고, 유튜브가 준 조회수의 변화만 보여 드려요.</p></div>
+      ${trafficCardHtml(info)}`;
   }
   return `<div class="card"><h2 class="section-title">지금 흐름</h2>
     <p class="flow-label">${esc(flowLabel(sig))}${estTag(sig)}</p>${facts ? `<p class="note">${esc(facts)}</p>` : ''}${earlier}${reuploadNote(post, twin)}
     <p class="note muted">${esc(PLATFORM_NAME[info.platform])}은 어디서 들어왔는지 알려 주지 않아요. 올린 지 하루가 지나도 조회가 계속 늘면 추천으로 퍼지는 것으로 봐요(추정).</p></div>`;
+}
+
+// 유튜브 유입 경로. 아직 숫자가 없으면 저장된 연결의 권한을 보고 언제부터 보일지 알린다.
+const YT_ANALYTICS_SCOPE = 'https://www.googleapis.com/auth/yt-analytics.readonly';
+function trafficCardHtml(info) {
+  const t = info.traffic;
+  let body;
+  if (t?.sources.length) {
+    body = `<ul class="traffic">${t.sources.map((x) => `<li><span>${esc(trafficName(x.source))}</span><b class="num">${fmt(x.views)}회</b></li>`).join('')}</ul>
+      <p class="note">유튜브 분석 기준, 게시일부터 ${esc(shortDate(t.date))}까지 누적이에요. 최근 며칠은 유튜브가 아직 집계하지 않아 빠질 수 있어요.</p>`;
+  } else {
+    const allowed = state.data.tokens.find((x) => x.platform === 'youtube')?.scopes?.includes(YT_ANALYTICS_SCOPE);
+    body = allowed
+      ? '<p class="note">분석 권한이 있어요. 다음 날 아침 6시 수집부터 보여요. 유튜브가 집계하는 데 하루 이틀 걸려서 갓 올린 영상은 조금 늦게 보일 수 있어요.</p>'
+      : '<p class="note">12월 20일 이후 분석 권한을 허용하면 보여요. 지금 유튜브 연결에는 분석 권한이 없어요. 평균 시청 시간도 그때부터 함께 보여요.</p>';
+  }
+  return `<div class="card"><h2 class="section-title">유입 경로</h2>${body}</div>`;
 }
 
 // 플랫폼이 주는 알고리즘 지표와, 주지 않아서 비어 있는 지표를 함께 알린다(공식 문서 기준).
@@ -638,7 +650,7 @@ function renderPosts() {
       ${purges.map((r) => `
         <div class="gone-item">
           <div class="meta"><span class="dot ${r.platform}"></span>${esc(whenKorean(r.purged_at))} 지움 · ${esc(whenKorean(r.gone_at))}부터 안 보이던 ${esc(PLATFORM_NAME[r.platform])} 글(번호 ${r.post_id})</div>
-          <div class="muted">정보 ${r.post_rows}줄, 날짜별 ${r.daily_rows}줄, 시간별 ${r.hourly_rows}줄${r.traffic_rows ? `, 들어온 길 ${r.traffic_rows}줄` : ''}</div>
+          <div class="muted">정보 ${r.post_rows}줄, 날짜별 ${r.daily_rows}줄, 시간별 ${r.hourly_rows}줄${r.traffic_rows ? `, 유입 경로 ${r.traffic_rows}줄` : ''}</div>
         </div>`).join('')}
     </details>` : '';
   app.innerHTML = `
