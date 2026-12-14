@@ -1,9 +1,9 @@
 import { createClient } from 'https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.120.0/+esm';
-import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=f4058e56da';
+import { SUPABASE_PUBLISHABLE_KEY, SUPABASE_URL } from './config.js?v=648f054e9f';
 import {
   addDays, buildDataset, collectionHealth, findRebound, FLOW, growthCurve, hourlyCurve, koreaToday, MIN_PEERS, NO_MULTIPLE_PLATFORMS, PLATFORMS, postRow, rankPosts, sortByFirstDay, summarize, trendSeries, twinOf,
-} from './metrics.js?v=f4058e56da';
-import { mountLineChart } from './chart.js?v=f4058e56da';
+} from './metrics.js?v=648f054e9f';
+import { mountLineChart } from './chart.js?v=648f054e9f';
 
 const db = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY);
 const app = document.getElementById('app');
@@ -466,10 +466,15 @@ function renderHome() {
 // 인스타그램 계정 도달을 팔로워·비팔로워로 나눈 값(가장 최근 하루). 인스타는 게시글 단위로는 나눠 주지 않는다.
 function reachSplitHtml(ds, selected) {
   if (selected && selected !== 'instagram') return '';
+  const split = reachSplit(ds);
+  if (!split) return '';
+  const r = split.row;
+  return `<p class="note reach-split">인스타그램 ${esc(shortDate(addDays(split.date, -1)))} 하루 도달: <span class="nowrap">팔로워 <b class="num">${fmt(r.reach_followers)}</b>명</span> · <span class="nowrap">비팔로워 <b class="num">${fmt(r.reach_non_followers)}</b>명</span></p>`;
+}
+
+function reachSplit(ds) {
   const date = [...ds.dates].reverse().find((d) => ds.accounts.get(`instagram|${d}`)?.reach_non_followers != null);
-  if (!date) return '';
-  const r = ds.accounts.get(`instagram|${date}`);
-  return `<p class="note reach-split">인스타그램 ${esc(shortDate(addDays(date, -1)))} 하루 도달: 팔로워 <b class="num">${fmt(r.reach_followers)}</b>명 · 비팔로워 <b class="num">${fmt(r.reach_non_followers)}</b>명</p>`;
+  return date ? { date, row: ds.accounts.get(`instagram|${date}`) } : null;
 }
 
 // ---------- 게시글 ----------
@@ -478,6 +483,9 @@ const FLOW_LABEL = { early: '아직 판단하기 일러요', spreading: '계속 
 const flowLabel = (sig) => (sig.state === 'stalled' ? (sig.ageHours <= HOURLY_DAYS * 24 ? '초기 노출에서 멈춤' : '지금은 멈춤') : FLOW_LABEL[sig.state]);
 const spanText = (n, unit) => (unit === 'hour' ? `${n}시간` : n === 1 ? '하루' : `${n}일`);
 const trafficName = (source) => TRAFFIC_NAME[source] ?? source;
+// 조회 증가로 추천 여부를 미루어 본 판단은 추정이라고 붙인다. "아직 이르다·기록 부족"은 판단이 아니라서 붙이지 않는다.
+const ESTIMATED_FLOW = new Set(['spreading', 'stalled', 'rebound']);
+const estTag = (sig) => (ESTIMATED_FLOW.has(sig.state) ? ' <small class="est">추정</small>' : '');
 
 function reboundText(r, unit) {
   const when = unit === 'hour' ? whenKorean(r.to.at) : shortDate(r.to.at);
@@ -486,41 +494,74 @@ function reboundText(r, unit) {
 
 // 근거 숫자: 최근 증가(또는 다시 오른 때)와 전체 조회수. 받은 값의 차이만 쓴다.
 function flowFacts(sig) {
+  return flowFactParts(sig).join(' · ');
+}
+
+// 좁은 화면에서 "120회"가 "120 / 회"로 끊기지 않게 조각마다 묶는다.
+function flowFactsHtml(sig) {
+  return flowFactParts(sig).map((t) => `<span class="nowrap">${esc(t)}</span>`).join(' · ');
+}
+
+function flowFactParts(sig) {
   const parts = [];
   if (sig.state === 'rebound' && sig.rebound) parts.push(reboundText(sig.rebound, sig.unit));
   else if (sig.recent?.span > 0) parts.push(`최근 ${spanText(sig.recent.span, sig.unit)} +${fmt(sig.recent.gain)}회`);
   if (sig.total != null) parts.push(`전체 ${fmt(sig.total)}회`);
-  return parts.join(' · ');
+  return parts;
 }
 
 // 유튜브는 정책상 직접 만든 판단 말을 붙이지 않는다. 유튜브가 준 숫자를 많은 순으로 늘어놓기만 한다.
 function signalLineHtml(p) {
-  const facts = flowFacts(p.signal);
+  const facts = flowFactsHtml(p.signal);
   if (p.platform === 'youtube') {
     const top = p.traffic?.sources[0];
-    const text = [top ? `가장 많이 들어온 길 ${trafficName(top.source)} ${fmt(top.views)}회` : '', facts].filter(Boolean).join(' · ');
-    return text ? `<div class="signal muted">${esc(text)}</div>` : '';
+    const html = [top ? `<span class="nowrap">${esc(`가장 많이 들어온 길 ${trafficName(top.source)} ${fmt(top.views)}회`)}</span>` : '', facts].filter(Boolean).join(' · ');
+    return html ? `<div class="signal muted">${html}</div>` : '';
   }
-  return `<div class="signal"><b>${esc(flowLabel(p.signal))}</b>${facts ? ` <span class="muted">${esc(facts)}</span>` : ''}</div>`;
+  return `<div class="signal"><b>${esc(flowLabel(p.signal))}</b>${estTag(p.signal)}${facts ? ` <span class="muted">${facts}</span>` : ''}</div>`;
 }
 
-function flowCardHtml(info) {
+// 다시 올린 글은 이전 글 기록을 판단에 섞지 않는다. 이전 글은 아래 그래프에서 비교로만 보여 준다.
+function reuploadNote(post, twin) {
+  if (!twin || post.gone_at) return '';
+  const unit = post.platform === 'youtube' ? '영상' : '글';
+  const what = post.platform === 'youtube' ? '흐름 숫자' : '흐름 판단과 숫자';
+  return `<p class="note">다시 올린 ${unit}이라 ${what}는 이 ${unit} 기록만 써요. 이전 ${unit}(삭제됨)은 아래 그래프에서 비교로만 보여요.</p>`;
+}
+
+function flowCardHtml(info, post, twin) {
   const sig = info.signal;
   const facts = flowFacts(sig);
   const earlier = sig.rebound && sig.state !== 'rebound' ? `<p class="note">멈췄다가 다시 오른 때: ${esc(reboundText(sig.rebound, sig.unit))}</p>` : '';
   if (info.platform === 'youtube') {
     const t = info.traffic;
-    const body = t?.sources.length
-      ? `<ul class="traffic">${t.sources.map((x) => `<li><span>${esc(trafficName(x.source))}</span><b class="num">${fmt(x.views)}회</b></li>`).join('')}</ul>
+    const traffic = t?.sources.length
+      ? `<h2 class="section-title">들어온 길</h2><ul class="traffic">${t.sources.map((x) => `<li><span>${esc(trafficName(x.source))}</span><b class="num">${fmt(x.views)}회</b></li>`).join('')}</ul>
         <p class="note">유튜브 분석 기준, 게시일부터 ${esc(shortDate(t.date))}까지 누적이에요. 최근 며칠은 유튜브가 아직 집계하지 않아 빠질 수 있어요.</p>`
-      : '<p class="note">유입 경로는 유튜브 분석 권한을 허용한 다음 날 아침 수집부터 보여요.</p>';
-    return `<div class="card"><h2 class="section-title">들어온 길</h2>${body}
-      ${facts ? `<p class="note">조회 흐름: ${esc(facts)}</p>` : ''}${earlier}
-      <p class="note muted">유튜브는 정책상 직접 만든 판단을 붙이지 않고, 유튜브가 준 숫자를 많은 순으로만 보여 드려요.</p></div>`;
+      : '<p class="note muted">들어온 길과 평균 시청 시간은 유튜브 분석 권한을 다시 허용한 다음 날 아침 수집부터 보여요.</p>';
+    return `<div class="card"><h2 class="section-title">시간별 흐름</h2>
+      <p class="note">${facts ? esc(facts) : '기록이 더 쌓이면 보여요.'}</p>${earlier}${reuploadNote(post, twin)}
+      <p class="note muted">유튜브는 정책상 직접 만든 판단 말을 붙이지 않고, 유튜브가 준 조회수의 변화만 보여 드려요.</p>
+      ${traffic}</div>`;
   }
   return `<div class="card"><h2 class="section-title">지금 흐름</h2>
-    <p class="flow-label">${esc(flowLabel(sig))}</p>${facts ? `<p class="note">${esc(facts)}</p>` : ''}${earlier}
+    <p class="flow-label">${esc(flowLabel(sig))}${estTag(sig)}</p>${facts ? `<p class="note">${esc(facts)}</p>` : ''}${earlier}${reuploadNote(post, twin)}
     <p class="note muted">${esc(PLATFORM_NAME[info.platform])}은 어디서 들어왔는지 알려 주지 않아요. 올린 지 하루가 지나도 조회가 계속 늘면 추천으로 퍼지는 것으로 봐요(추정).</p></div>`;
+}
+
+// 플랫폼이 주는 알고리즘 지표와, 주지 않아서 비어 있는 지표를 함께 알린다(공식 문서 기준).
+function signalNotesHtml(ds, post, info) {
+  const notes = [];
+  if (post.platform === 'instagram') {
+    if (info.skipRate != null) notes.push('넘김 비율은 릴스를 처음 3초 안에 넘긴 비율이에요. 인스타그램이 추정해서 주는 값이에요.');
+    if (post.format === 'reel') notes.push('이 글을 보고 팔로우한 수는 인스타그램이 피드 글에만 주고 릴스에는 주지 않아요.');
+    const split = reachSplit(ds);
+    notes.push(split
+      ? `팔로워·비팔로워 도달은 인스타그램이 글별로 주지 않아서 계정 전체 값만 있어요. ${shortDate(addDays(split.date, -1))} 하루 팔로워 ${fmt(split.row.reach_followers)}명 · 비팔로워 ${fmt(split.row.reach_non_followers)}명.`
+      : '팔로워·비팔로워 도달은 인스타그램이 글별로 주지 않아서 계정 전체 값만 받아요.');
+  }
+  if (post.platform === 'threads') notes.push('쓰레드는 글별 팔로우 수와 팔로워·비팔로워 도달을 주지 않아요.');
+  return notes.map((n) => `<p class="note muted">${esc(n)}</p>`).join('');
 }
 
 function statsHtml(p) {
@@ -779,13 +820,14 @@ function renderDetail(id) {
         ${info.reach == null ? '' : stat('도달', info.reach)}
         ${info.avgWatchMs == null ? '' : `<div class="stat"><small class="muted">평균 시청</small><b>${(info.avgWatchMs / 1000).toFixed(1)}초</b></div>`}
         ${info.avgViewPct == null ? '' : `<div class="stat"><small class="muted">평균 시청 비율</small><b>${Number(info.avgViewPct).toFixed(1)}%</b></div>`}
-        ${info.skipRate == null ? '' : `<div class="stat"><small class="muted">넘김 비율</small><b>${Number(info.skipRate).toFixed(1)}%</b></div>`}
+        ${info.skipRate == null ? '' : `<div class="stat"><small class="muted">넘김 비율</small><b>${Number(info.skipRate).toFixed(1)}%</b><span class="est">추정</span></div>`}
         ${info.follows == null ? '' : stat('이 글로 팔로우', info.follows)}
         ${info.profileVisits == null ? '' : stat('프로필 방문', info.profileVisits)}
       </div>
+      ${post.gone_at ? '' : signalNotesHtml(ds, post, info)}
       ${post.gone_at ? '' : `<a class="open-link" href="${esc(post.url)}" target="_blank" rel="noopener noreferrer">원본 게시글 열기 ↗</a>`}
     </div>
-    ${post.gone_at ? goneCardHtml(post, info) : flowCardHtml(info)}
+    ${post.gone_at ? goneCardHtml(post, info) : flowCardHtml(info, post, twin)}
     ${hourlyCardHtml(post, twin)}
     ${post.gone_at ? '' : multipleCardHtml(post, info.multiple)}
     <div class="card"><h2 class="section-title">성장 곡선 <small class="muted">게시 후 날짜별 누적 조회수</small></h2>${growth}</div>`;

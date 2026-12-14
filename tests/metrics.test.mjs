@@ -389,3 +389,49 @@ test('직접 연결한 다시 올린 글이 제목보다 먼저 짝이 되고, �
   assert.equal(postRow(ds, ds.gonePosts.find((p) => p.id === 20), NOW).purgeAt, null);
   assert.equal(purgeAt('2026-12-13T21:00:00Z'), '2027-01-13T20:35:00.000Z');
 });
+
+test('다시 올린 글의 흐름은 그 글 기록만으로 판단하고, 삭제된 이전 글에는 흐름을 매기지 않는다', () => {
+  const oldPublished = NOW - 60 * H;
+  const newPublished = NOW - 30 * H;
+  const hourly = (postId, published, views) => views.map((v, h) => ({ post_id: postId, captured_at: new Date(published + (h + 0.5) * H).toISOString(), views: v }));
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [
+      { id: 3, platform: 'youtube', title: '1편', url: 'u', format: 'video', published_at: new Date(oldPublished).toISOString(), gone_at: new Date(NOW - 31 * H).toISOString(), reuploaded_as: 127, post_daily: [], post_hourly: [] },
+      { id: 127, platform: 'youtube', title: '1편', url: 'u', format: 'video', published_at: new Date(newPublished).toISOString(), gone_at: null, post_daily: [], post_hourly: [] },
+    ],
+    recentHourlyRows: [
+      ...hourly(3, oldPublished, [...ramp(10, 0, 50), ...flat(14, 450), ...ramp(5, 470, 40)]),
+      ...hourly(127, newPublished, [...ramp(18, 0, 20), ...flat(12, 340)]),
+    ],
+  });
+  const fresh = postRow(ds, ds.posts[0], NOW);
+  assert.equal(fresh.signal.state, 'stalled', '이전 글의 "다시 오름"이 섞이지 않는다');
+  assert.equal(fresh.signal.total, 340);
+  assert.equal(postRow(ds, ds.gonePosts[0], NOW).signal, null);
+});
+
+test('조회수가 있던 글이 잠깐 0으로 들어온 기록은 받지 못한 값으로 보고, 흐름과 현재 수치에 쓰지 않는다', () => {
+  const views = [...ramp(20, 0, 20), ...flat(14, 380)];
+  views[30] = 0;
+  views[31] = 0;
+  const { post, rows } = flowPost(34, views);
+  assert.deepEqual(hourlyCurve(post, rows).filter((p) => p.views === 0).map((p) => p.hour), [0], '첫 0은 실제 값');
+  const s = postSignal(post, rows, NOW);
+  assert.equal(s.state, 'stalled', '0에서 다시 380으로 돌아온 것을 다시 오름으로 보지 않는다');
+  assert.equal(s.rebound, null);
+
+  const ds = buildDataset({
+    accountRows: [],
+    postRows: [{ id: 1, platform: 'instagram', title: 't', url: 'u', format: 'reel', published_at: '2026-12-12T00:00:00Z',
+      post_daily: [{ snapshot_date: '2026-12-19', views: 120, reach: 115, skip_rate: 87.1, collected_at: '2026-12-18T21:05:00Z' }],
+      post_hourly: [{ captured_at: '2026-12-19T05:05:00Z', views: 0, likes: 3, reach: 0, skip_rate: 0 }] }],
+  });
+  const row = postRow(ds, ds.posts[0], NOW);
+  assert.deepEqual([row.views, row.reach, row.skipRate, row.likes], [120, 115, 87.1, 3]);
+});
+
+test('성장 곡선도 값이 있던 글이 0으로 나온 날은 비운다', () => {
+  const post = { published_at: '2026-12-10T00:00:00Z', daily: new Map([['2026-12-11', { views: 50 }], ['2026-12-12', { views: 0 }], ['2026-12-13', { views: 60 }]]) };
+  assert.deepEqual(growthCurve(post).map((p) => p.views), [50, null, 60]);
+});

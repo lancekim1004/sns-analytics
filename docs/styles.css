@@ -194,3 +194,7 @@ form.login .error { color: var(--down); font-size: 14px; min-height: 1.2em; marg
 .gone-item .muted { font-size: 13px; }
 .purge-when { color: var(--text); }
 div.gone-item { cursor: default; }
+.est { display: inline-block; border: 1px solid var(--line); border-radius: 999px; padding: 0 6px; font-size: 11px; font-weight: 500; color: var(--text-2); vertical-align: middle; line-height: 16px; }
+.flow-label .est { font-size: 12px; }
+.nowrap { white-space: nowrap; }
+.stat > .est { margin-top: 2px; }

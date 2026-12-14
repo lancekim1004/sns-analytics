@@ -95,7 +95,13 @@ export function currentPostValues(post) {
   const hourlyNewer = hourly && (!daily || Date.parse(hourly.captured_at) >= Date.parse(dailyAt));
   const [newer, older] = hourlyNewer ? [hourly, daily] : [daily, hourly];
   // 유튜브 분석 숫자처럼 하루 수집에만 있는 값은 더 최근 기록에 비어 있어서, 그때만 다른 기록에서 가져온다.
-  const pick = (key) => newer?.[key] ?? older?.[key] ?? null;
+  // 메타가 가끔 몇 시간 동안 인사이트를 0으로 준다. 이전 기록에 값이 있는데 0이면 받지 못한 값으로 본다.
+  const pick = (key) => {
+    const v = newer?.[key] ?? null;
+    const o = older?.[key] ?? null;
+    if (v == null || (Number(v) === 0 && Number(o) > 0)) return o;
+    return v;
+  };
   return {
     views: pick('views'),
     likes: pick('likes'),
@@ -284,7 +290,8 @@ export function postRow(ds, p, now = Date.now()) {
     skipRate: cur.skipRate,
     avgViewPct: cur.avgViewPct,
     traffic: p.traffic,
-    signal: postSignal(p, p.recentHourly, now),
+    // 삭제된 글에는 흐름을 매기지 않는다. 다시 올린 글은 자기 기록만으로 판단한다.
+    signal: p.gone_at ? null : postSignal(p, p.recentHourly, now),
     updatedAt: cur.at,
     firstDay: p.firstDay,
     // 하루 증가량은 하루 기록끼리 비교한다(매일 아침 기준).
@@ -374,8 +381,15 @@ export function postMultiple(ds, post) {
 // 게시글 성장 곡선: 게시 후 날수별 누적 조회수.
 export function growthCurve(post) {
   const start = publishedDay(post);
+  let seen = 0;
   return [...post.daily.keys()].sort()
-    .map((date) => ({ date, age: daysBetween(start, date), views: post.daily.get(date).views ?? null }))
+    .map((date) => {
+      const v = post.daily.get(date).views ?? null;
+      // 시간별 곡선과 같이, 값이 있던 글이 0으로 나온 날은 받지 못한 날로 본다.
+      const views = v === 0 && seen > 0 ? null : v;
+      seen = Math.max(seen, views ?? 0);
+      return { date, age: daysBetween(start, date), views };
+    })
     .filter((p) => p.age >= 0);
 }
 
@@ -418,7 +432,13 @@ export function hourlyCurve(post, rows) {
     const seen = byHour.get(hour);
     if (!seen || r.captured_at > seen.at) byHour.set(hour, { hour, at: r.captured_at, views: r.views });
   }
-  return [...byHour.values()].sort((a, b) => a.hour - b.hour);
+  // 누적 조회수가 있던 글이 0으로 나온 기록은 플랫폼이 값을 주지 못한 것이라 뺀다(기록 자체는 그대로 둔다).
+  let seen = 0;
+  return [...byHour.values()].sort((a, b) => a.hour - b.hour).filter((p) => {
+    if (p.views === 0 && seen > 0) return false;
+    seen = Math.max(seen, p.views);
+    return true;
+  });
 }
 
 // ---------- 흐름: 알고리즘이 계속 보여 주는지 ----------
