@@ -2,7 +2,7 @@ import 'jsr:@supabase/functions-js/edge-runtime.d.ts';
 import { createClient } from 'npm:@supabase/supabase-js@2';
 import {
   type Alert, breakouts, existingMilestoneKeys, expiries, failures, isQuietHour, type Log, milestones, type Platform,
-  type Post, purgeNotices, type Snapshot, weekly,
+  postFromRows, purgeNotices, type Snapshot, weekly,
 } from './rules.ts';
 import { generateVapidKeys, type PushMessage, sendPush, type Subscription, type VapidKeys } from './webpush.ts';
 
@@ -104,10 +104,7 @@ async function snapshot(now: number): Promise<Snapshot> {
     db.from('posts').select('id, title, gone_at').eq('platform', 'youtube').not('gone_at', 'is', null),
   ]);
   type Row = { platform: Platform; followers: number | null; total_views: number | null };
-  const postRows = check(posts, '글 읽기') as (Omit<Post, 'hourly' | 'latestDaily'> & {
-    post_hourly: Post['hourly'];
-    post_daily: NonNullable<Post['latestDaily']>[];
-  })[];
+  const postRows = check(posts, '글 읽기') as Parameters<typeof postFromRows>[0][];
   const hourlyRows = check(hourly, '계정 시간 기록 읽기') as Row[];
   const dailyRows = check(daily, '계정 하루 기록 읽기') as (Row & { snapshot_date: string })[];
 
@@ -116,14 +113,7 @@ async function snapshot(now: number): Promise<Snapshot> {
   const weekAgoDate = koreaDate(now, -7);
   return {
     now,
-    posts: postRows.map((p) => ({
-      id: p.id,
-      platform: p.platform,
-      title: p.title,
-      published_at: p.published_at,
-      hourly: [...p.post_hourly].sort((a, b) => Date.parse(a.captured_at) - Date.parse(b.captured_at)),
-      latestDaily: [...p.post_daily].sort((a, b) => Date.parse(b.collected_at) - Date.parse(a.collected_at))[0] ?? null,
-    })),
+    posts: postRows.map(postFromRows),
     runs: check(runs, '수집 기록 읽기') as Snapshot['runs'],
     tokens: check(tokens, '연결 상태 읽기') as Snapshot['tokens'],
     accounts: [...latest.values()].map((r) => ({ platform: r.platform, followers: r.followers, totalViews: r.total_views })),

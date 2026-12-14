@@ -1,7 +1,7 @@
 import { assert, assertEquals } from 'jsr:@std/assert@1';
 import {
   breakouts, existingMilestoneKeys, expiries, failures, isQuietHour, type Log, milestones, type Platform, type Post,
-  purgeAt, purgeNotices, type Run, type Snapshot, thresholdsUpTo, weekly,
+  postFromRows, purgeAt, purgeNotices, type Run, type Snapshot, thresholdsUpTo, weekly,
 } from './rules.ts';
 
 const NOW = Date.parse('2026-12-20T03:00:00Z'); // 한국 시간 12:00
@@ -130,4 +130,27 @@ Deno.test('삭제 영상 정리: 지우기 3일 전부터 한 번 알리고, 그
   assertEquals(notice.map((a) => [a.key, a.kind, a.urgent]), [['purge:3:2026-12-13', 'purge', false]]);
   assert(notice[0].body.includes('1월 13일 05:35') && notice[0].body.includes('퇴근길'));
   assertEquals(purgeNotices(snap({ now: at + H, goneVideos: [gone] })), []);
+});
+
+Deno.test('메타가 잠깐 0으로 준 조회수: 값이 있던 글의 0 기록은 빼서 급상승 비교와 첫 기록을 흔들지 않는다', () => {
+  const published = NOW - 300 * H;
+  const at = (h: number) => new Date(published + h * H + 60_000).toISOString();
+  const p = postFromRows({
+    id: 4, platform: 'instagram', title: '글4', published_at: new Date(published).toISOString(),
+    post_hourly: [{ captured_at: at(6), views: 0 }, { captured_at: at(5), views: 120 }, { captured_at: at(0), views: 0 }],
+    post_daily: [{ collected_at: at(7), views: 0 }],
+  });
+  assertEquals(p.hourly.map((r) => r.views), [0, 120], '처음 0은 실제 값, 120 뒤의 0은 뺀다');
+  assertEquals(p.latestDaily, null, '하루 기록도 0이면 받지 못한 값');
+
+  const peers = [post(2, 'instagram', 100, { 6: 100 }), post(3, 'instagram', 200, { 6: 90 }), p];
+  assertEquals(breakouts(snap({ posts: [post(1, 'instagram', 6, { 6: 190 }), ...peers] })), [], '0 대신 120으로 비교해 가운데 값 100의 2배가 안 된다');
+
+  const fresh = postFromRows({
+    id: 5, platform: 'instagram', title: '새 글', published_at: new Date(NOW - 30 * H).toISOString(),
+    post_hourly: [{ captured_at: new Date(NOW - 3 * H).toISOString(), views: 120 }],
+    post_daily: [{ collected_at: new Date(NOW - H).toISOString(), views: 0 }],
+  });
+  const summary = weekly(snap({ posts: [fresh], accounts: [{ platform: 'instagram', followers: 3, totalViews: null }] }));
+  assert(summary.body.includes('「새 글」 120회'), '주간 요약의 가장 많이 본 글이 0회로 나오지 않는다');
 });

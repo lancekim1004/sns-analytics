@@ -26,6 +26,31 @@ export interface Post {
   latestDaily: { collected_at: string; views: number | null } | null;
 }
 
+// 자료에서 읽은 글 한 줄을 규칙이 쓰는 모양으로 바꾼다.
+// 메타가 가끔 몇 시간 동안 인사이트를 0으로 준다. 조회수가 있던 글의 0 기록은 받지 못한 값으로 보고 뺀다(저장된 기록은 그대로).
+export function postFromRows(p: Omit<Post, 'hourly' | 'latestDaily'> & {
+  post_hourly: Post['hourly'];
+  post_daily: NonNullable<Post['latestDaily']>[];
+}): Post {
+  let seen = 0;
+  const hourly = [...p.post_hourly]
+    .sort((a, b) => Date.parse(a.captured_at) - Date.parse(b.captured_at))
+    .filter((r) => {
+      if (r.views === 0 && seen > 0) return false;
+      seen = Math.max(seen, r.views ?? 0);
+      return true;
+    });
+  const daily = [...p.post_daily].sort((a, b) => Date.parse(b.collected_at) - Date.parse(a.collected_at))[0] ?? null;
+  return {
+    id: p.id,
+    platform: p.platform,
+    title: p.title,
+    published_at: p.published_at,
+    hourly,
+    latestDaily: daily && daily.views === 0 && seen > 0 ? null : daily,
+  };
+}
+
 export interface Run {
   id: number;
   platform: Platform;
